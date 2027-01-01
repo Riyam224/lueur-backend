@@ -1931,3 +1931,34 @@ class MemoryDeleteAllRaceTests(TransactionTestCase):
         self.user.refresh_from_db()
         self.assertEqual(self.user.memory_summary, "Other session note.")
         self.assertEqual(self.user.memory_updated_at, newer)
+
+
+# ---------------------------------------------------------------------------
+# Arabic crisis text never reaches Groq through stored or replayed text.
+# ---------------------------------------------------------------------------
+AR_CRISIS_TEXT = "أريد أن أنتحر"
+
+
+class ArabicCrisisRedactionTests(TestCase):
+    def test_arabic_crisis_text_redacted_from_memory_transcript(self):
+        from .ai_model import _build_session_transcript
+
+        transcript = _build_session_transcript(
+            [{"role": "user", "content": AR_CRISIS_TEXT}], "😔", AR_CRISIS_TEXT, "أنا هنا"
+        )
+
+        sent = " ".join(m["content"] for m in transcript)
+        self.assertNotIn(AR_CRISIS_TEXT, sent)
+        self.assertIn("(a difficult moment)", sent)
+
+    def test_arabic_crisis_text_redacted_from_weekly_letter_context(self):
+        from .services import build_weekly_letter_context
+
+        for thoughts in (AR_CRISIS_TEXT, "كان يوماً جميلاً"):
+            JournalEntry.objects.create(user_id="7", emoji="😔", thoughts=thoughts)
+
+        formatted = build_weekly_letter_context("7")["formatted_entries"]
+
+        self.assertNotIn(AR_CRISIS_TEXT, formatted)
+        self.assertIn("(a difficult moment)", formatted)
+        self.assertIn("كان يوماً جميلاً", formatted)

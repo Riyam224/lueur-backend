@@ -12,6 +12,7 @@ from django.utils import timezone
 from accounts.models import User
 
 from .crisis import contains_crisis_language
+from .crisis_ar import contains_crisis_language_ar
 from .groq_budget_guard import (
     check_and_reserve_budget_with_retry,
     estimate_tokens,
@@ -116,7 +117,9 @@ def generate_ai_response(
 
 
 def _redact_crisis(text):
-    return "(a difficult moment)" if contains_crisis_language(text) else text
+    if contains_crisis_language(text) or contains_crisis_language_ar(text):
+        return "(a difficult moment)"
+    return text
 
 
 def _build_session_transcript(history, emoji, thoughts, ai_reply):

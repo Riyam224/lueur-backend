@@ -6,8 +6,7 @@ from django.utils import timezone
 
 from accounts.models import User
 
-from .ai_model import _weekly_letter_cache_key, generate_weekly_letter
-from .crisis import contains_crisis_language
+from .ai_model import _redact_crisis, _weekly_letter_cache_key, generate_weekly_letter
 from .models import JournalEntry
 
 logger = logging.getLogger(__name__)
@@ -30,7 +29,7 @@ def build_weekly_letter_context(user_id):
     formatted_entries = "\n".join(
         [
             f"- {e.created_at.strftime('%A')}: felt {e.emoji}, wrote: "
-            f"'{e.thoughts[:100] if not contains_crisis_language(e.thoughts) else '(a difficult moment)'}'"
+            f"'{_redact_crisis(e.thoughts)[:100]}'"
             for e in entries
         ]
     )
