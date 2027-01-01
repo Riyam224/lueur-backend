@@ -14,6 +14,7 @@ from accounts.models import User
 from .crisis import contains_crisis_language
 from .crisis_ar import contains_crisis_language_ar
 from .groq_budget_guard import (
+    SOURCE_CHAT,
     check_and_reserve_budget,
     check_and_reserve_budget_with_retry,
     estimate_tokens,
@@ -25,6 +26,7 @@ from .models import JournalEntry
 logger = logging.getLogger(__name__)
 
 WEEKLY_LETTER_CACHE_TIMEOUT = 60 * 60 * 24  # 24 hours
+WEEKLY_LETTER_MAX_TOKENS = 700
 HISTORY_WINDOW = 8
 SESSION_END_TAG = "[SESSION_END]"
 MEMORY_SUMMARY_MAX_TOKENS = 220
@@ -61,7 +63,7 @@ def _is_rate_limited(exc):
     return getattr(getattr(exc, "response", None), "status_code", None) == 429
 
 
-def _call_groq(payload, budgeted=True):
+def _call_groq(payload, source=SOURCE_CHAT):
     """Sends a chat completion to Groq. Every attempt reserves its own budget;
     raises LunaUnavailable if there's no room for the first one."""
     deadline = time.monotonic() + GROQ_DEADLINE_SECONDS
@@ -70,15 +72,13 @@ def _call_groq(payload, budgeted=True):
         "Content-Type": "application/json",
     }
 
-    reservation = None
-    if budgeted:
-        prompt_tokens = sum(estimate_tokens(m["content"]) for m in payload["messages"])
-        response_tokens = payload["max_tokens"]
-        reservation = check_and_reserve_budget_with_retry(
-            prompt_tokens, estimated_response_tokens=response_tokens
-        )
-        if not reservation:
-            raise LunaUnavailable("Groq budget unavailable")
+    prompt_tokens = sum(estimate_tokens(m["content"]) for m in payload["messages"])
+    response_tokens = payload["max_tokens"]
+    reservation = check_and_reserve_budget_with_retry(
+        prompt_tokens, estimated_response_tokens=response_tokens, source=source
+    )
+    if not reservation:
+        raise LunaUnavailable("Groq budget unavailable")
 
     last_error = None
     for attempt in range(GROQ_MAX_ATTEMPTS):
@@ -86,10 +86,9 @@ def _call_groq(payload, budgeted=True):
             time.sleep(GROQ_RETRY_BACKOFF_SECONDS)
             if deadline - time.monotonic() < GROQ_MIN_ATTEMPT_SECONDS:
                 break
-            if budgeted:
-                reservation = check_and_reserve_budget(prompt_tokens, response_tokens)
-                if not reservation:
-                    break
+            reservation = check_and_reserve_budget(prompt_tokens, response_tokens, source)
+            if not reservation:
+                break
 
         remaining = deadline - time.monotonic()
         connect = min(GROQ_CONNECT_TIMEOUT, remaining / 2)
@@ -99,7 +98,7 @@ def _call_groq(payload, budgeted=True):
             response.raise_for_status()
             data = response.json()
             used = _used_tokens(data)
-            if budgeted and used is not None:
+            if used is not None:
                 record_usage(reservation, used)
             content = data["choices"][0]["message"]["content"]
             if not content or not content.strip():
@@ -299,7 +298,8 @@ def _weekly_letter_cache_key(formatted_entries, entries_count, dominant_emoji, p
 
 
 def generate_weekly_letter(
-    formatted_entries, entries_count, dominant_emoji, preferred_language=None, gender=None
+    formatted_entries, entries_count, dominant_emoji, preferred_language=None, gender=None,
+    source=SOURCE_CHAT,
 ):
     cache_key = _weekly_letter_cache_key(
         formatted_entries, entries_count, dominant_emoji, preferred_language, gender
@@ -311,6 +311,8 @@ def generate_weekly_letter(
     system_prompt = LunaPromptProvider.get_weekly_letter_prompt(preferred_language, gender)
     payload = {
         "model": GROQ_MODEL,
+        "max_tokens": WEEKLY_LETTER_MAX_TOKENS,
+        "reasoning_effort": "low",  # default effort could use up the cap
         "messages": [
             {
                 "role": "system",
@@ -322,6 +324,6 @@ def generate_weekly_letter(
             },
         ],
     }
-    letter = _call_groq(payload, budgeted=False)
+    letter = _call_groq(payload, source=source)
     cache.set(cache_key, letter, timeout=WEEKLY_LETTER_CACHE_TIMEOUT)
     return letter

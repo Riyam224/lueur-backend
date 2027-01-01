@@ -2205,3 +2205,124 @@ class CallGroqBudgetTests(_FakeClockMixin, TestCase):
             self._call()
 
         self.assertLess(self.now - started, 30)
+
+
+# ---------------------------------------------------------------------------
+# Weekly letter: budgeted, capped, and the nightly cron paced and limited.
+# ---------------------------------------------------------------------------
+class CronDailyShareTests(_FakeClockMixin, TestCase):
+    def _use_cron_requests(self, count):
+        for _ in range(count):
+            self.assertTrue(self._reserve(source="cron"))
+            self._advance(61)
+
+    def test_cron_is_refused_after_30_requests(self):
+        self._use_cron_requests(30)
+
+        self.assertFalse(self._reserve(source="cron"))
+
+    def test_chat_still_allowed_after_cron_used_its_share(self):
+        self._use_cron_requests(30)
+
+        self.assertTrue(self._reserve())
+
+    def test_cron_share_is_free_again_for_the_next_nightly_run(self):
+        self._use_cron_requests(30)
+
+        self._advance(23 * 60 * 60)
+
+        self.assertTrue(self._reserve(source="cron"))
+
+    def test_exhausted_cron_share_fails_without_waiting(self):
+        self._use_cron_requests(30)
+        started = self.now
+
+        self.assertFalse(check_and_reserve_budget_with_retry(1, 0, source="cron"))
+        self.assertEqual(self.now, started)
+
+
+class _WeeklyLetterGroqMixin(_FakeClockMixin):
+    def setUp(self):
+        super().setUp()
+        patcher = patch("therapist.ai_model.requests.post", return_value=_GroqReply())
+        self.mock_post = patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class WeeklyLetterBudgetTests(_WeeklyLetterGroqMixin, TestCase):
+    def _generate(self, **kwargs):
+        from .ai_model import generate_weekly_letter
+
+        return generate_weekly_letter("- Monday: fine", 2, "😊", **kwargs)
+
+    def test_letter_refused_when_budget_is_used_up(self):
+        from .ai_model import LunaUnavailable
+
+        self._free_slots_this_minute()
+
+        with self.assertRaises(LunaUnavailable):
+            self._generate()
+        self.mock_post.assert_not_called()
+
+    def test_letter_request_counts_against_the_budget(self):
+        self._generate()
+
+        self.assertEqual(self._free_slots_this_minute(), 7)
+
+    def test_letter_reply_is_capped_at_700_tokens_with_low_reasoning(self):
+        self._generate()
+
+        payload = self.mock_post.call_args.kwargs["json"]
+        self.assertEqual(payload["max_tokens"], 700)
+        self.assertEqual(payload["reasoning_effort"], "low")
+
+    def test_cached_letter_uses_no_budget(self):
+        self._generate()
+        self._generate()
+
+        self.assertEqual(self._free_slots_this_minute(), 7)
+
+
+class WeeklyLetterCronTests(_WeeklyLetterGroqMixin, TestCase):
+    def _users_with_entries(self, count):
+        for user_id in range(1, count + 1):
+            for i in range(2):
+                JournalEntry.objects.create(
+                    user_id=str(user_id), emoji="😊", thoughts=f"user {user_id} entry {i}"
+                )
+
+    def _run(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        out = StringIO()
+        call_command("generate_weekly_letters", stdout=out)
+        return out.getvalue()
+
+    def test_cron_pauses_20_seconds_after_each_live_request(self):
+        self._users_with_entries(3)
+        started = self.now
+
+        self._run()
+
+        self.assertEqual(self.mock_post.call_count, 3)
+        self.assertEqual(self.now - started, 60)
+
+    def test_cron_does_not_pause_for_a_cached_letter(self):
+        self._users_with_entries(3)
+        self._run()
+        started = self.now
+
+        self._run()
+
+        self.assertEqual(self.now, started)
+
+    def test_cron_stops_at_30_requests_and_says_so(self):
+        self._users_with_entries(32)
+
+        output = self._run()
+
+        self.assertEqual(self.mock_post.call_count, 30)
+        self.assertIn("30 warmed", output)
+        self.assertIn("daily share", output)

@@ -26,6 +26,13 @@ SAFE_REQUESTS_PER_MINUTE = 8      # Groq: 10
 SAFE_REQUESTS_PER_DAY = 90        # Groq: 100
 SAFE_TOKENS_PER_MINUTE = 6_400    # Groq: 8,000
 SAFE_TOKENS_PER_DAY = 180_000     # Groq: 200,000
+SAFE_CRON_REQUESTS_PER_DAY = 30   # the nightly job's share of the 90
+
+SOURCE_CHAT = "chat"  # anything a user is waiting on
+SOURCE_CRON = "cron"
+# Shorter than a day on purpose: over a full 24h, last night's requests would
+# still be counted when tonight's run starts at the same time.
+CRON_WINDOW_SECONDS = 23 * 60 * 60
 
 MINUTE_SECONDS = 60
 DAY_SECONDS = 24 * 60 * 60
@@ -92,7 +99,22 @@ def _save_ledger(entries):
     cache.set(LEDGER_KEY, entries, timeout=DAY_SECONDS + MINUTE_SECONDS)
 
 
-def _daily_room(entries, tokens):
+def _cron_count(entries, now):
+    return sum(
+        1 for e in entries
+        if e["source"] == SOURCE_CRON and e["at"] > now - CRON_WINDOW_SECONDS
+    )
+
+
+def cron_requests_used():
+    """Requests the nightly job has made within its current window."""
+    now = time.time()
+    return _cron_count(_load_ledger(now), now)
+
+
+def _daily_room(entries, tokens, source, now):
+    if source == SOURCE_CRON and _cron_count(entries, now) >= SAFE_CRON_REQUESTS_PER_DAY:
+        return False
     return (
         len(entries) < SAFE_REQUESTS_PER_DAY
         and sum(e["tokens"] for e in entries) + tokens <= SAFE_TOKENS_PER_DAY
@@ -107,7 +129,9 @@ def _minute_room(entries, tokens, now):
     )
 
 
-def check_and_reserve_budget(estimated_prompt_tokens: int, estimated_response_tokens: int = 180):
+def check_and_reserve_budget(
+    estimated_prompt_tokens: int, estimated_response_tokens: int = 180, source: str = SOURCE_CHAT
+):
     """
     Call this BEFORE every attempt sent to Groq. Returns a reservation id
     (to pass to record_usage) if it's safe to proceed, or False if we're near
@@ -116,11 +140,11 @@ def check_and_reserve_budget(estimated_prompt_tokens: int, estimated_response_to
     now = time.time()
     tokens = estimated_prompt_tokens + estimated_response_tokens
     entries = _load_ledger(now)
-    if not (_daily_room(entries, tokens) and _minute_room(entries, tokens, now)):
+    if not (_daily_room(entries, tokens, source, now) and _minute_room(entries, tokens, now)):
         return False
 
     reservation = uuid.uuid4().hex
-    entries.append({"id": reservation, "at": now, "tokens": tokens})
+    entries.append({"id": reservation, "at": now, "tokens": tokens, "source": source})
     _save_ledger(entries)
     return reservation
 
@@ -140,6 +164,7 @@ def check_and_reserve_budget_with_retry(
     estimated_response_tokens: int = 180,
     max_wait_seconds: float = BUDGET_MAX_WAIT_SECONDS,
     retry_interval: float = 1.5,
+    source: str = SOURCE_CHAT,
 ):
     """
     Same contract as check_and_reserve_budget, but rides out momentary
@@ -151,7 +176,7 @@ def check_and_reserve_budget_with_retry(
     deadline = time.time() + max_wait_seconds
     while True:
         reservation = check_and_reserve_budget(
-            estimated_prompt_tokens, estimated_response_tokens
+            estimated_prompt_tokens, estimated_response_tokens, source
         )
         if reservation:
             return reservation
@@ -159,7 +184,7 @@ def check_and_reserve_budget_with_retry(
         if (
             now >= deadline
             or tokens > SAFE_TOKENS_PER_MINUTE
-            or not _daily_room(_load_ledger(now), tokens)
+            or not _daily_room(_load_ledger(now), tokens, source, now)
         ):
             return False
         time.sleep(min(retry_interval, deadline - now))

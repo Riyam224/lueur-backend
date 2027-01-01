@@ -7,6 +7,7 @@ from django.utils import timezone
 from accounts.models import User
 
 from .ai_model import _redact_crisis, _weekly_letter_cache_key, generate_weekly_letter
+from .groq_budget_guard import SOURCE_CRON
 from .models import JournalEntry
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,7 @@ def warm_weekly_letter_cache(user_id):
             context["dominant_emoji"],
             preferred_language,
             gender,
+            source=SOURCE_CRON,
         )
         return True
     except Exception as exc:

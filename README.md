@@ -537,6 +537,8 @@ Both paths share one implementation, so there's no risk of the manual path doing
 python manage.py generate_weekly_letters
 ```
 
+The job pauses 20 seconds after each live request and uses at most 30 of the 90 daily Groq requests; anyone left over gets their letter generated when they open it.
+
 Intended to run nightly via Railway Cron, so that when a user actually opens `GET /api/companion/weekly-letter/` during the day, it serves from cache instead of making a live Groq call. It shares `build_weekly_letter_context()` with the live endpoint, so the warmed cache entry is generated from the exact same data the endpoint would otherwise compute itself.
 
 ---
