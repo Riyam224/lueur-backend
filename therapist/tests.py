@@ -1962,3 +1962,18 @@ class ArabicCrisisRedactionTests(TestCase):
         self.assertNotIn(AR_CRISIS_TEXT, formatted)
         self.assertIn("(a difficult moment)", formatted)
         self.assertIn("كان يوماً جميلاً", formatted)
+
+
+class BudgetCounterCullingTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def test_budget_counters_survive_many_cached_letters(self):
+        # DatabaseCache culls in key order once it holds MAX_ENTRIES rows,
+        # and "groq:budget..." style keys sort before the letters.
+        cache.set("groq:budget-probe", 90, timeout=60 * 60)
+        for i in range(400):
+            cache.set(f"groq:weekly_letter:{i:064d}", "letter", timeout=60 * 60)
+
+        self.assertEqual(cache.get("groq:budget-probe"), 90)

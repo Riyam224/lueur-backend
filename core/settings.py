@@ -41,6 +41,10 @@ CACHES = {
     "default": {
         "BACKEND": "django.core.cache.backends.db.DatabaseCache",
         "LOCATION": "django_cache_table",
+        # The default of 300 culls rows in key order once exceeded, which
+        # would delete the Groq budget counters as weekly letters pile up.
+        # Expired rows are removed first, so live rows stay far below this.
+        "OPTIONS": {"MAX_ENTRIES": 10_000},
     }
 }
 
