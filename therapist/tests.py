@@ -3,6 +3,7 @@ import time
 from datetime import timedelta
 from unittest.mock import patch
 
+import requests
 from django.core.cache import cache
 from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
@@ -10,6 +11,7 @@ from rest_framework.test import APIClient
 
 from core.test_utils import make_v1_variant
 
+from . import groq_budget_guard as guard
 from .admin import JournalEntryAdmin
 from .crisis import contains_crisis_language, CRISIS_RESPONSE
 from .crisis_ar import (
@@ -1977,3 +1979,229 @@ class BudgetCounterCullingTests(TestCase):
             cache.set(f"groq:weekly_letter:{i:064d}", "letter", timeout=60 * 60)
 
         self.assertEqual(cache.get("groq:budget-probe"), 90)
+
+
+# ---------------------------------------------------------------------------
+# Groq budget guard: rolling windows, retries, usage correction, deadline.
+# ---------------------------------------------------------------------------
+class _FakeClockMixin:
+    """Drives the guard's and _call_groq's clock by hand; sleep advances it."""
+
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        # Starts on a whole minute just ahead of the real clock: the cache
+        # also computes expiry from time.time(), so a clock in the past
+        # would expire every counter at once.
+        self.base = (time.time() // 60 + 1) * 60
+        self.now = self.base
+        for target, fake in (
+            ("time.time", lambda: self.now),
+            ("time.monotonic", lambda: self.now),
+            ("time.sleep", self._advance),
+        ):
+            patcher = patch(target, side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _advance(self, seconds):
+        self.now += seconds
+
+    def _reserve(self, prompt=1, response=0, **kwargs):
+        return guard.check_and_reserve_budget(prompt, response, **kwargs)
+
+    def _free_slots_this_minute(self):
+        count = 0
+        while self._reserve():
+            count += 1
+        return count
+
+
+class BudgetGuardLimitTests(_FakeClockMixin, TestCase):
+    def test_ninth_request_in_a_minute_is_refused(self):
+        self.assertEqual(self._free_slots_this_minute(), 8)
+
+    def test_minute_window_is_rolling_not_a_calendar_bucket(self):
+        self.now = self.base + 59  # one second before a calendar minute ends
+        self._free_slots_this_minute()
+
+        self._advance(2)
+
+        self.assertFalse(self._reserve())
+
+    def test_request_is_allowed_again_after_sixty_seconds(self):
+        self._free_slots_this_minute()
+
+        self._advance(61)
+
+        self.assertTrue(self._reserve())
+
+    def _use_daily_requests(self, count):
+        for _ in range(count):
+            self.assertTrue(self._reserve())
+            self._advance(61)
+
+    def test_ninety_first_request_in_24_hours_is_refused(self):
+        self._use_daily_requests(90)
+
+        self.assertFalse(self._reserve())
+
+    def test_daily_requests_free_up_24_hours_after_they_were_made(self):
+        self._use_daily_requests(90)
+
+        self._advance(24 * 60 * 60 - 90 * 61 + 1)  # just past the first one
+
+        self.assertTrue(self._reserve())
+
+    def test_tokens_per_minute_capped_at_6400(self):
+        self.assertTrue(self._reserve(prompt=6000, response=400))
+
+        self.assertFalse(self._reserve(prompt=1))
+
+    def test_tokens_per_day_capped_at_180000(self):
+        for _ in range(30):
+            self.assertTrue(self._reserve(prompt=6000))
+            self._advance(61)
+
+        self.assertFalse(self._reserve(prompt=1))
+
+    def test_recorded_usage_replaces_the_estimate(self):
+        reservation = self._reserve(prompt=1000, response=400)
+
+        guard.record_usage(reservation, 100)
+
+        self.assertTrue(self._reserve(prompt=6300))
+
+
+class BudgetGuardFailFastTests(_FakeClockMixin, TestCase):
+    def _assert_fails_without_waiting(self, prompt):
+        started = self.now
+
+        self.assertFalse(check_and_reserve_budget_with_retry(prompt, 0))
+        self.assertEqual(self.now, started)
+
+    def test_daily_request_limit_fails_at_once(self):
+        for _ in range(90):
+            self._reserve()
+            self._advance(61)
+
+        self._assert_fails_without_waiting(1)
+
+    def test_daily_token_limit_fails_at_once(self):
+        for _ in range(30):
+            self._reserve(prompt=6000)
+            self._advance(61)
+
+        self._assert_fails_without_waiting(1)
+
+    def test_request_larger_than_a_whole_minute_fails_at_once(self):
+        self._assert_fails_without_waiting(6401)
+
+
+class EstimateTokensTests(TestCase):
+    def test_english_is_four_chars_per_token(self):
+        self.assertEqual(guard.estimate_tokens("a" * 400), 100)
+
+    def test_arabic_is_two_and_a_half_chars_per_token(self):
+        self.assertEqual(guard.estimate_tokens("ب" * 250), 100)
+
+    def test_mixed_text_counts_each_script_at_its_own_rate(self):
+        self.assertEqual(guard.estimate_tokens("ب" * 250 + "a" * 400), 200)
+
+
+class _GroqReply:
+    def __init__(self, status=200, usage=None):
+        self.status_code = status
+        self.usage = usage
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code}", response=self)
+
+    def json(self):
+        data = {"choices": [{"message": {"content": "hey"}}]}
+        if self.usage is not None:
+            data["usage"] = self.usage
+        return data
+
+
+class CallGroqBudgetTests(_FakeClockMixin, TestCase):
+    PAYLOAD = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 400}
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch("therapist.ai_model.requests.post")
+        self.mock_post = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _call(self):
+        from .ai_model import _call_groq
+
+        return _call_groq(self.PAYLOAD)
+
+    def test_every_retry_counts_as_a_request(self):
+        self.mock_post.side_effect = requests.ConnectionError("down")
+
+        with self.assertRaises(requests.ConnectionError):
+            self._call()
+
+        self.assertEqual(self.mock_post.call_count, 2)
+        self.assertEqual(self._free_slots_this_minute(), 6)
+
+    def test_no_retry_when_the_budget_has_no_room_for_it(self):
+        for _ in range(7):
+            self._reserve()
+        self.mock_post.side_effect = requests.ConnectionError("down")
+
+        with self.assertRaises(requests.ConnectionError):
+            self._call()
+
+        self.assertEqual(self.mock_post.call_count, 1)
+
+    def test_429_is_never_retried(self):
+        self.mock_post.return_value = _GroqReply(status=429)
+
+        with self.assertRaises(requests.HTTPError):
+            self._call()
+
+        self.assertEqual(self.mock_post.call_count, 1)
+
+    def test_reservation_corrected_from_response_usage(self):
+        self.mock_post.return_value = _GroqReply(usage={"total_tokens": 100})
+
+        self._call()
+
+        self.assertTrue(self._reserve(prompt=6300))
+
+    def test_cached_tokens_are_not_counted(self):
+        self.mock_post.return_value = _GroqReply(usage={
+            "total_tokens": 600, "prompt_tokens_details": {"cached_tokens": 500},
+        })
+
+        self._call()
+
+        self.assertTrue(self._reserve(prompt=6300))
+
+    def test_estimate_kept_when_response_has_no_usage(self):
+        self.mock_post.return_value = _GroqReply()
+
+        self._call()
+
+        self.assertFalse(self._reserve(prompt=6000))  # 401 still reserved
+
+    def test_budget_wait_plus_timed_out_retries_stay_under_gunicorn_timeout(self):
+        for _ in range(8):
+            self._reserve()
+        self._advance(55)  # the first slot frees up five seconds from now
+
+        def time_out(*args, **kwargs):
+            self._advance(sum(kwargs["timeout"]))
+            raise requests.Timeout("slow")
+
+        self.mock_post.side_effect = time_out
+        started = self.now
+
+        with self.assertRaises(requests.Timeout):
+            self._call()
+
+        self.assertLess(self.now - started, 30)

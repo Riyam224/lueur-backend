@@ -14,8 +14,10 @@ from accounts.models import User
 from .crisis import contains_crisis_language
 from .crisis_ar import contains_crisis_language_ar
 from .groq_budget_guard import (
+    check_and_reserve_budget,
     check_and_reserve_budget_with_retry,
     estimate_tokens,
+    record_usage,
 )
 from .luna_prompts import LunaPromptProvider
 from .models import JournalEntry
@@ -31,7 +33,11 @@ MEMORY_SUMMARY_MAX_CHARS = 600
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODEL = "openai/gpt-oss-20b"
-GROQ_TIMEOUT = (5, 15)  # (connect, read) seconds
+GROQ_CONNECT_TIMEOUT = 5
+GROQ_READ_TIMEOUT = 15
+# Budget wait, attempts and backoff together, under gunicorn's 30s timeout.
+GROQ_DEADLINE_SECONDS = 25
+GROQ_MIN_ATTEMPT_SECONDS = 4  # don't start a retry with less time than this
 GROQ_MAX_ATTEMPTS = 2
 GROQ_RETRY_BACKOFF_SECONDS = 1
 
@@ -41,18 +47,60 @@ class LunaUnavailable(Exception):
     The caller shows an honest fallback line and saves nothing."""
 
 
-def _call_groq(payload):
+def _used_tokens(data):
+    """Tokens Groq counted against the limits, or None if not reported.
+    Cached prompt tokens don't count."""
+    usage = data.get("usage") or {}
+    total = usage.get("total_tokens")
+    if total is None:
+        return None
+    return total - ((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+
+
+def _is_rate_limited(exc):
+    return getattr(getattr(exc, "response", None), "status_code", None) == 429
+
+
+def _call_groq(payload, budgeted=True):
+    """Sends a chat completion to Groq. Every attempt reserves its own budget;
+    raises LunaUnavailable if there's no room for the first one."""
+    deadline = time.monotonic() + GROQ_DEADLINE_SECONDS
     headers = {
         "Authorization": f"Bearer {GROQ_API_KEY}",
         "Content-Type": "application/json",
     }
 
+    reservation = None
+    if budgeted:
+        prompt_tokens = sum(estimate_tokens(m["content"]) for m in payload["messages"])
+        response_tokens = payload["max_tokens"]
+        reservation = check_and_reserve_budget_with_retry(
+            prompt_tokens, estimated_response_tokens=response_tokens
+        )
+        if not reservation:
+            raise LunaUnavailable("Groq budget unavailable")
+
     last_error = None
     for attempt in range(GROQ_MAX_ATTEMPTS):
+        if attempt:
+            time.sleep(GROQ_RETRY_BACKOFF_SECONDS)
+            if deadline - time.monotonic() < GROQ_MIN_ATTEMPT_SECONDS:
+                break
+            if budgeted:
+                reservation = check_and_reserve_budget(prompt_tokens, response_tokens)
+                if not reservation:
+                    break
+
+        remaining = deadline - time.monotonic()
+        connect = min(GROQ_CONNECT_TIMEOUT, remaining / 2)
+        timeout = (connect, min(GROQ_READ_TIMEOUT, remaining - connect))
         try:
-            response = requests.post(GROQ_URL, json=payload, headers=headers, timeout=GROQ_TIMEOUT)
+            response = requests.post(GROQ_URL, json=payload, headers=headers, timeout=timeout)
             response.raise_for_status()
             data = response.json()
+            used = _used_tokens(data)
+            if budgeted and used is not None:
+                record_usage(reservation, used)
             content = data["choices"][0]["message"]["content"]
             if not content or not content.strip():
                 # openai/gpt-oss models spend part of max_tokens on internal
@@ -63,9 +111,9 @@ def _call_groq(payload):
                 raise ValueError("Groq returned empty content")
             return content
         except (requests.RequestException, KeyError, IndexError, ValueError) as exc:
+            if _is_rate_limited(exc):
+                raise  # retrying a 429 only burns more of the limit
             last_error = exc
-            if attempt < GROQ_MAX_ATTEMPTS - 1:
-                time.sleep(GROQ_RETRY_BACKOFF_SECONDS)
 
     raise last_error
 
@@ -86,10 +134,6 @@ def generate_ai_response(
     system_prompt = LunaPromptProvider.get_system_prompt(
         preferred_language, gender, memory_summary, context_flag
     )
-
-    prompt_tokens = estimate_tokens(system_prompt + str(history) + thoughts)
-    if not check_and_reserve_budget_with_retry(prompt_tokens, estimated_response_tokens=400):
-        raise LunaUnavailable("Groq budget unavailable")
 
     payload = {
         "model": GROQ_MODEL,
@@ -146,12 +190,6 @@ def _generate_session_memory_summary(transcript, preferred_language, gender, pre
     )
     transcript_text = "\n".join(f"{m['role']}: {m['content']}" for m in transcript)
 
-    prompt_tokens = estimate_tokens(system_prompt + transcript_text)
-    if not check_and_reserve_budget_with_retry(
-        prompt_tokens, estimated_response_tokens=MEMORY_SUMMARY_MAX_TOKENS
-    ):
-        return None
-
     payload = {
         "model": GROQ_MODEL,
         "temperature": 0.7,
@@ -162,7 +200,10 @@ def _generate_session_memory_summary(transcript, preferred_language, gender, pre
             {"role": "user", "content": transcript_text},
         ],
     }
-    return _call_groq(payload)
+    try:
+        return _call_groq(payload)
+    except LunaUnavailable:
+        return None
 
 
 def _truncate_summary(summary):
@@ -281,6 +322,6 @@ def generate_weekly_letter(
             },
         ],
     }
-    letter = _call_groq(payload)
+    letter = _call_groq(payload, budgeted=False)
     cache.set(cache_key, letter, timeout=WEEKLY_LETTER_CACHE_TIMEOUT)
     return letter

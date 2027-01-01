@@ -1,41 +1,39 @@
 """
 groq_budget_guard.py
 
-Lightweight, dependency-free guard to keep Lueur inside Groq's Free tier
-limits (30 requests/min, 14,400 requests/day, 6,000 tokens/min for
-llama-3.1-8b-instant as of writing) without needing Redis or Celery.
+Keeps Lueur inside Groq's Free tier limits for openai/gpt-oss-20b
+(10 requests/min, 100 requests/day, 8,000 tokens/min, 200,000 tokens/day)
+without needing Redis or Celery.
 
-Uses Django's cache framework as the counter store. Works out of the box
-with LocMemCache (Django's default) for a single-process Railway deploy.
-If you ever scale to multiple workers/dynos, swap CACHES to a shared
-backend (e.g. Railway's Redis add-on) — LocMemCache counters don't share
-state across processes.
+One ledger in Django's cache holds every request of the last 24 hours, so all
+limits are rolling windows rather than calendar buckets. One request is
+reserved per attempt sent to Groq (retries included), and the estimated
+tokens are replaced with the real figure once the response reports usage.
 
-This guard covers two call sites today: the main chat call in
-generate_ai_response(), and the fire-and-forget post-session memory
-summarization in trigger_memory_update()/_generate_session_memory_summary()
-(therapist/ai_model.py). The summarization call runs on a background thread
-after the HTTP response is already sent, so a budget miss there just skips
-that turn's memory update (memory_summary stays as it was) rather than
-risking tipping the account over Groq's rate limit.
+The ledger is read and written without a lock, so two processes reserving in
+the same instant can record only one of the two. The margins below Groq's
+limits are there to absorb that.
 """
 
 import random
 import time
-from datetime import date
+import uuid
 
 from django.core.cache import cache
 
-# ---- Groq Free tier limits (leave headroom — don't run to the exact edge) ----
-LIMIT_REQUESTS_PER_MINUTE = 30
-LIMIT_REQUESTS_PER_DAY = 14_400
-LIMIT_TOKENS_PER_MINUTE = 6_000
+# ---- Our ceilings, with margin below Groq's Free tier limits ----
+SAFE_REQUESTS_PER_MINUTE = 8      # Groq: 10
+SAFE_REQUESTS_PER_DAY = 90        # Groq: 100
+SAFE_TOKENS_PER_MINUTE = 6_400    # Groq: 8,000
+SAFE_TOKENS_PER_DAY = 180_000     # Groq: 200,000
 
-# Safety margins: stop ourselves before we actually hit Groq's ceiling,
-# so a burst of a few extra requests doesn't tip us into a hard 429.
-SAFE_REQUESTS_PER_MINUTE = int(LIMIT_REQUESTS_PER_MINUTE * 0.8)   # 24
-SAFE_REQUESTS_PER_DAY = int(LIMIT_REQUESTS_PER_DAY * 0.9)          # ~12,960
-SAFE_TOKENS_PER_MINUTE = int(LIMIT_TOKENS_PER_MINUTE * 0.8)        # 4,800
+MINUTE_SECONDS = 60
+DAY_SECONDS = 24 * 60 * 60
+LEDGER_KEY = "groq:ledger"
+
+# Longest a request waits for room in the per-minute window. Kept small so
+# that the wait plus the Groq attempts finish inside gunicorn's 30s timeout.
+BUDGET_MAX_WAIT_SECONDS = 6
 
 # Fallback lines shown when Luna can't reply (budget near the ceiling, or a
 # Groq error). Be honest and warm: say plainly that Luna can't reply right
@@ -68,74 +66,100 @@ def get_fallback_message(preferred_language=None):
     return random.choice(messages)
 
 
-def _minute_bucket():
-    return int(time.time() // 60)
-
-
-def _day_bucket():
-    return date.today().isoformat()
+def _is_arabic(char):
+    return (
+        "\u0600" <= char <= "\u06FF" or "\u0750" <= char <= "\u077F"
+        or "\u08A0" <= char <= "\u08FF" or "\uFB50" <= char <= "\uFDFF"
+        or "\uFE70" <= char <= "\uFEFF"
+    )
 
 
 def estimate_tokens(text):
     """
-    Rough, dependency-free token estimate (~4 chars per token for English).
-    Good enough for a soft budget check — we don't need tiktoken-level
-    precision, just enough to avoid blowing the TPM ceiling.
+    Rough, dependency-free token estimate: about 2.5 characters per token for
+    Arabic and 4 for everything else. Only used until the response reports
+    the real usage.
     """
-    return max(1, len(text) // 4)
+    arabic = sum(1 for char in text if _is_arabic(char))
+    return max(1, int(arabic / 2.5 + (len(text) - arabic) / 4))
 
 
-def check_and_reserve_budget(estimated_prompt_tokens: int, estimated_response_tokens: int = 180) -> bool:
+def _load_ledger(now):
+    return [e for e in cache.get(LEDGER_KEY, []) if e["at"] > now - DAY_SECONDS]
+
+
+def _save_ledger(entries):
+    cache.set(LEDGER_KEY, entries, timeout=DAY_SECONDS + MINUTE_SECONDS)
+
+
+def _daily_room(entries, tokens):
+    return (
+        len(entries) < SAFE_REQUESTS_PER_DAY
+        and sum(e["tokens"] for e in entries) + tokens <= SAFE_TOKENS_PER_DAY
+    )
+
+
+def _minute_room(entries, tokens, now):
+    recent = [e for e in entries if e["at"] > now - MINUTE_SECONDS]
+    return (
+        len(recent) < SAFE_REQUESTS_PER_MINUTE
+        and sum(e["tokens"] for e in recent) + tokens <= SAFE_TOKENS_PER_MINUTE
+    )
+
+
+def check_and_reserve_budget(estimated_prompt_tokens: int, estimated_response_tokens: int = 180):
     """
-    Call this BEFORE making a Groq request. Returns True if it's safe to
-    proceed, False if we're near the ceiling and should show the fallback
-    message instead of calling Groq at all.
-
-    On True, this also increments the counters (i.e. "reserves" the budget),
-    so call it exactly once per actual Groq call you intend to make.
+    Call this BEFORE every attempt sent to Groq. Returns a reservation id
+    (to pass to record_usage) if it's safe to proceed, or False if we're near
+    a ceiling and should not call Groq.
     """
-    minute_key = f"groq:reqs:min:{_minute_bucket()}"
-    day_key = f"groq:reqs:day:{_day_bucket()}"
-    tokens_key = f"groq:tokens:min:{_minute_bucket()}"
-
-    current_minute_reqs = cache.get(minute_key, 0)
-    current_day_reqs = cache.get(day_key, 0)
-    current_minute_tokens = cache.get(tokens_key, 0)
-
-    projected_tokens = current_minute_tokens + estimated_prompt_tokens + estimated_response_tokens
-
-    if current_minute_reqs >= SAFE_REQUESTS_PER_MINUTE:
-        return False
-    if current_day_reqs >= SAFE_REQUESTS_PER_DAY:
-        return False
-    if projected_tokens >= SAFE_TOKENS_PER_MINUTE:
+    now = time.time()
+    tokens = estimated_prompt_tokens + estimated_response_tokens
+    entries = _load_ledger(now)
+    if not (_daily_room(entries, tokens) and _minute_room(entries, tokens, now)):
         return False
 
-    # Reserve — increment with appropriate expiry so buckets self-clean.
-    cache.set(minute_key, current_minute_reqs + 1, timeout=65)
-    cache.set(day_key, current_day_reqs + 1, timeout=60 * 60 * 26)
-    cache.set(tokens_key, projected_tokens, timeout=65)
+    reservation = uuid.uuid4().hex
+    entries.append({"id": reservation, "at": now, "tokens": tokens})
+    _save_ledger(entries)
+    return reservation
 
-    return True
+
+def record_usage(reservation, tokens):
+    """Replaces a reservation's estimated tokens with what Groq counted."""
+    entries = _load_ledger(time.time())
+    for entry in entries:
+        if entry["id"] == reservation:
+            entry["tokens"] = tokens
+            _save_ledger(entries)
+            return
 
 
 def check_and_reserve_budget_with_retry(
     estimated_prompt_tokens: int,
     estimated_response_tokens: int = 180,
-    max_wait_seconds: float = 12,
+    max_wait_seconds: float = BUDGET_MAX_WAIT_SECONDS,
     retry_interval: float = 1.5,
-) -> bool:
+):
     """
     Same contract as check_and_reserve_budget, but rides out momentary
-    bursts instead of failing immediately: rechecks every retry_interval
-    seconds until max_wait_seconds elapses. A request-heavy second that
-    clears up shortly after should resolve silently rather than falling
-    back to the "Luna can't reply right now" message.
+    bursts: rechecks every retry_interval seconds until max_wait_seconds
+    elapses. Fails at once when waiting can't help: a daily limit is reached,
+    or the request is larger than a whole minute's allowance.
     """
+    tokens = estimated_prompt_tokens + estimated_response_tokens
     deadline = time.time() + max_wait_seconds
     while True:
-        if check_and_reserve_budget(estimated_prompt_tokens, estimated_response_tokens):
-            return True
-        if time.time() >= deadline:
+        reservation = check_and_reserve_budget(
+            estimated_prompt_tokens, estimated_response_tokens
+        )
+        if reservation:
+            return reservation
+        now = time.time()
+        if (
+            now >= deadline
+            or tokens > SAFE_TOKENS_PER_MINUTE
+            or not _daily_room(_load_ledger(now), tokens)
+        ):
             return False
-        time.sleep(retry_interval)
+        time.sleep(min(retry_interval, deadline - now))
