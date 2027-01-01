@@ -2326,3 +2326,80 @@ class WeeklyLetterCronTests(_WeeklyLetterGroqMixin, TestCase):
         self.assertEqual(self.mock_post.call_count, 30)
         self.assertIn("30 warmed", output)
         self.assertIn("daily share", output)
+
+
+# ---------------------------------------------------------------------------
+# Weekly letter prompt size and dominant emoji.
+# ---------------------------------------------------------------------------
+def _entry_at(user_id, age, emoji="😊", thoughts="fine", entry_type="mood_chat"):
+    entry = JournalEntry.objects.create(
+        user_id=str(user_id), emoji=emoji, thoughts=thoughts, entry_type=entry_type
+    )
+    JournalEntry.objects.filter(pk=entry.pk).update(created_at=timezone.now() - age)
+
+
+class WeeklyLetterContextTests(TestCase):
+    def _context(self):
+        from .services import build_weekly_letter_context
+
+        return build_weekly_letter_context("5")
+
+    def _chats(self, count, emoji="😊", first_age_minutes=1000, label="chat"):
+        for i in range(count):
+            _entry_at(
+                "5", timedelta(minutes=first_age_minutes - i),
+                emoji=emoji, thoughts=f"{label}-{i:03d}.",
+            )
+
+    def _activities(self, count):
+        for _ in range(count):
+            _entry_at("5", timedelta(minutes=5), emoji="", thoughts="", entry_type="breathing")
+
+    def test_prompt_holds_only_the_40_most_recent_chats_oldest_first(self):
+        self._chats(45)
+
+        lines = self._context()["formatted_entries"].splitlines()
+
+        self.assertEqual(len(lines), 40)
+        self.assertIn("chat-005.", lines[0])
+        self.assertIn("chat-044.", lines[-1])
+
+    def test_activity_entries_are_left_out_of_the_prompt(self):
+        self._chats(2)
+        self._activities(3)
+
+        lines = self._context()["formatted_entries"].splitlines()
+
+        self.assertEqual(len(lines), 2)
+
+    def test_entry_count_covers_the_whole_week(self):
+        self._chats(45)
+        self._activities(2)
+
+        self.assertEqual(self._context()["entries_count"], 47)
+
+    def test_dominant_emoji_counts_every_chat_of_the_week(self):
+        self._chats(45, emoji="😢", first_age_minutes=2000, label="old")
+        self._chats(30, emoji="😊", first_age_minutes=1000, label="new")
+
+        self.assertEqual(self._context()["dominant_emoji"], "😢")
+
+    def test_dominant_emoji_ignores_activities_and_empty_emojis(self):
+        self._chats(2, emoji="😢")
+        self._chats(3, emoji="", first_age_minutes=500)
+        for _ in range(4):
+            _entry_at("5", timedelta(minutes=5), emoji="🎨", entry_type="drawing")
+
+        self.assertEqual(self._context()["dominant_emoji"], "😢")
+
+    def test_dominant_emoji_is_empty_without_a_chat_emoji(self):
+        self._activities(2)
+
+        self.assertEqual(self._context()["dominant_emoji"], "")
+
+    def test_tied_emojis_resolve_to_the_one_used_first(self):
+        # A stable pick keeps the cache key the same in every process.
+        for i, emoji in enumerate("😊😢😡😴😰🥰😐🤗"):
+            self._chats(1, emoji=emoji, first_age_minutes=100 - i)
+
+        self.assertEqual(self._context()["dominant_emoji"], "😊")

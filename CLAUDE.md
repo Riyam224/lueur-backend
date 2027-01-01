@@ -51,7 +51,7 @@ This is a Django REST Framework application that provides an AI-powered wellness
      2. In one transaction, deletes every entry owned by the user and resets `memory_summary = ""` / `memory_updated_at = None` on the user
      3. Returns `{"deleted_count": N}` (200); other users' entries, memory, and cached letters are never touched
    - `WeeklyLetterAPIView`: GET-only endpoint
-     - Fetches last 7 days of entries for `str(request.user.id)` via `build_weekly_letter_context()` ([therapist/services.py](therapist/services.py))
+     - Fetches last 7 days of entries for `str(request.user.id)` via `build_weekly_letter_context()` ([therapist/services.py](therapist/services.py)). The prompt holds only the 40 most recent `mood_chat` entries; `entry_count` covers every entry in the week; `dominant_emoji` comes from the week's `mood_chat` entries, ignoring empty emojis (`""` if none)
      - Returns `{"letter": null, "reason": "not_enough_entries"}` if fewer than 2 entries
      - Calls `generate_weekly_letter(...)` (Groq, response cached 24h) to generate a personal weekly letter from Luna — may serve from cache if the nightly warm-up already ran for this user (see `generate_weekly_letters` management command below)
      - Returns letter text + stats (entry_count, dominant_emoji, streak, week_start, week_end)

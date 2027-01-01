@@ -1,4 +1,5 @@
 import logging
+from collections import Counter
 from datetime import timedelta
 
 from django.core.cache import cache
@@ -8,9 +9,12 @@ from accounts.models import User
 
 from .ai_model import _redact_crisis, _weekly_letter_cache_key, generate_weekly_letter
 from .groq_budget_guard import SOURCE_CRON
-from .models import JournalEntry
+from .models import EntryType, JournalEntry
 
 logger = logging.getLogger(__name__)
+
+# Keeps the prompt inside the per-minute token budget for very active users.
+LETTER_PROMPT_MAX_ENTRIES = 40
 
 
 def build_weekly_letter_context(user_id):
@@ -27,15 +31,21 @@ def build_weekly_letter_context(user_id):
     if entries_count < 2:
         return None
 
+    # entries_count covers everything logged this week; the prompt and the
+    # dominant emoji use chats only (activities carry no words or mood).
+    chats = entries.filter(entry_type=EntryType.MOOD_CHAT)
+    recent_chats = reversed(chats.order_by("-created_at")[:LETTER_PROMPT_MAX_ENTRIES])
     formatted_entries = "\n".join(
         [
             f"- {e.created_at.strftime('%A')}: felt {e.emoji}, wrote: "
             f"'{_redact_crisis(e.thoughts)[:100]}'"
-            for e in entries
+            for e in recent_chats
         ]
     )
-    emoji_list = [e.emoji for e in entries]
-    dominant_emoji = max(set(emoji_list), key=emoji_list.count)
+    emojis = Counter(emoji for emoji in chats.values_list("emoji", flat=True) if emoji)
+    # most_common keeps first-used order on ties, so the cache key is the
+    # same in every process.
+    dominant_emoji = emojis.most_common(1)[0][0] if emojis else ""
 
     return {
         "formatted_entries": formatted_entries,
