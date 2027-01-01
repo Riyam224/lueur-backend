@@ -27,7 +27,7 @@ Luna speaks **English and Arabic** (Modern Standard Arabic), selected per-user v
 - **Cross-session memory** — when a chat session ends (`[SESSION_END]`), Luna updates a short note (people, plans, things they enjoy or are looking forward to) on a background thread, building on the previous note rather than replacing it, and stores it as a rolling `memory_summary` (≤ 600 characters) on the user's profile (`accounts.User.memory_summary`/`memory_updated_at`); that summary is fed back into the system prompt on future chats so Luna can reference earlier context without the client ever sending or seeing the raw transcript — see [Cross-Session Memory](#cross-session-memory)
 - **Context-aware tone** — `generate/` accepts an optional `context_flag` (currently `post_exercise_breathing`) that softens Luna's system prompt right after the user finishes a breathing exercise
 - **Per-user data isolation** — every entry is scoped to the authenticated user (`request.user`); no client-supplied identifier is ever accepted
-- **Entry deletion** — delete a single journal entry by id, or every entry at once, both hard-deleted and scoped strictly to the authenticated user; the bulk delete requires an explicit `{"confirm": true}` body, also clears Luna's memory of the user and their cached weekly letter, and is rate-limited to 5/minute per user — see [Deleting Journal Entries](#deleting-journal-entries)
+- **Entry deletion** — delete a single journal entry by id, or every entry at once, both hard-deleted and scoped strictly to the authenticated user; the bulk delete requires an explicit `{"confirm": true}` body, also clears Luna's memory of the user and their saved weekly letters, and is rate-limited to 5/minute per user — see [Deleting Journal Entries](#deleting-journal-entries)
 - **Content reporting** — flag an offensive, inaccurate, or otherwise problematic Luna response without leaving the app, satisfying Google Play's AI-Generated Content policy requirement for chatbot apps; reports are snapshotted (independent of the original journal entry) and triaged by staff in Django admin — see [Reporting Content](#reporting-content)
 - **Groq free-tier budget guard** — `therapist/groq_budget_guard.py` tracks requests and tokens per minute and per day in rolling windows (8 RPM, 90 RPD, 6,400 TPM, 180,000 TPD, below Groq's free-tier limits) using Django's cache framework, counting each retry; when the shared budget is nearly exhausted, `generate/` skips Groq and returns one of a few rotating, honest "Luna can't reply right now" lines (bilingual, never a human excuse, never a system error, never saved) — see [Fallback replies](#fallback-replies)
 - **Luna's voice** — every user-facing string and prompt follows one tone rule, enforced by a test — see [Luna's Voice](#lunas-voice)
@@ -307,7 +307,7 @@ curl -X DELETE https://web-production-f8628.up.railway.app/api/v1/companion/entr
 - **404** — no matching entry for this user (wrong id, or someone else's entry)
 - **401** — missing/invalid/expired token
 
-**DELETE `/api/companion/entries/delete-all/`** — deletes every entry owned by the authenticated user, and also wipes what Luna remembers about them: `memory_summary` is cleared, `memory_updated_at` is reset to `null`, and their cached weekly letter is removed (the cache key is rebuilt from the current entries *before* they're deleted). Other users' data is never touched. Requires an explicit confirmation body; without it, nothing is deleted:
+**DELETE `/api/companion/entries/delete-all/`** — deletes every entry owned by the authenticated user, and also wipes what Luna remembers about them: `memory_summary` is cleared, `memory_updated_at` is reset to `null`, and their saved weekly letters are removed, including one being generated at that moment. Other users' data is never touched. Requires an explicit confirmation body; without it, nothing is deleted:
 
 ```bash
 curl -X DELETE https://web-production-f8628.up.railway.app/api/v1/companion/entries/delete-all/ \
@@ -441,13 +441,11 @@ Returns all mood entries for the authenticated user, newest first.
 
 ### GET `/api/companion/weekly-letter/`
 
-Luna writes a short, warm note from a friend about the authenticated user's week (last 7 days): a couple of specific things they shared — people, plans, small wins, things they enjoyed — and some encouragement for the week ahead. It's deliberately not a "week in review": no mood counts or analysis, and if they shared something heavy it isn't brought up.
+Luna writes a short, warm note from a friend about one week of the authenticated user's life: a couple of specific things they shared — people, plans, small wins, things they enjoyed — and some encouragement for the week ahead. It's deliberately not a "week in review": no mood counts or analysis, and if they shared something heavy it isn't brought up.
 
-Unlocks once the account is at least 7 x 24h old and the past 7 days hold mood chats on at least **3 different days**; returns `null` with a reason and the stats otherwise.
+**Fixed weeks.** Weeks are counted from when the account was created: letter N covers days 7(N-1) to 7N and unlocks when that week ends. It needs at least one mood chat in that week; a week without one keeps the previous letter. Each letter is generated once (one Groq call), saved, and returned unchanged until the next one is ready. It is written in the `preferred_language` set at the time.
 
-`stats.streak` is a real consecutive-day count (`calculate_streak()` in `therapist/views.py`), not just the number of entries — it walks backward from today (or yesterday, if nothing was logged today) and stops at the first gap. Any crisis-flagged entry in the window is redacted before its text is sent to Groq for the letter itself — see [Crisis Detection](#crisis-detection).
-
-The letter is written in the authenticated user's `preferred_language`. Its Groq-response cache key includes `preferred_language` and `gender`, so a cached English letter can never be served to an Arabic-preferring user (or vice versa) — see [Localization](#localization-arabic-support).
+**`stats` describe the same week as the letter**; `streak` is the consecutive-day count as that week ended. Dates are in UTC. Crisis-flagged text is redacted before anything is sent to Groq — see [Crisis Detection](#crisis-detection).
 
 **Response (200)**:
 
@@ -464,7 +462,7 @@ The letter is written in the authenticated user's `preferred_language`. Its Groq
 }
 ```
 
-**Response when the letter is still locked** — a letter is written only once the account is at least 7 x 24h old **and** the last 7 days hold mood chats on at least 3 different days (UTC). Until then no Groq call is made, and `stats` is still returned (`dominant_emoji` is `""` when there is none):
+**No letter yet** — `letter` is `null` and `stats` describe the week in progress. `reason` is `"not_enough_entries"` when no finished week has had a chat; it is absent when a letter is due but couldn't be generated (for example Groq is unreachable). A failed letter is retried after an hour.
 
 ```json
 {
@@ -476,21 +474,6 @@ The letter is written in the authenticated user's `preferred_language`. Its Groq
     "streak": 1,
     "week_start": "2026-09-24",
     "week_end": "2026-10-01"
-  }
-}
-```
-
-**Response when Groq fails** (the letter was unlocked, but `generate_weekly_letter()` raised — e.g. Groq is unreachable): `letter` is `null` but `stats` is still populated, and there is **no `reason` key** — this is how an integrator distinguishes it from the not-enough-entries case above.
-
-```json
-{
-  "letter": null,
-  "stats": {
-    "entry_count": 5,
-    "dominant_emoji": "😔",
-    "streak": 5,
-    "week_start": "2026-06-15",
-    "week_end": "2026-06-22"
   }
 }
 ```
@@ -528,7 +511,7 @@ or, on failure:
 
 ### Account Deletion
 
-**DELETE `/api/accounts/delete-account/`** (self-service, requires auth) — Deletes the Firebase identity (`firebase_admin.auth.delete_user`) first, then all matching `therapist.JournalEntry` rows, then the local Django row (`user.delete()`). If the Firebase-side call fails, the request returns `502` with `"We couldn't delete your account just now, and nothing was removed. Please try again in a bit."` and nothing else is deleted (no orphaned Firebase identity, retryable). The one exception is Firebase's `UserNotFoundError`: the identity is already gone, which is the outcome we want, so it's logged as a warning and the local data is deleted anyway. This applies to all three deletion paths (API, admin action, `delete_user_by_email`), since they share `delete_user_account()`. That final `user.delete()` also cascades to the user's `therapist.ContentReport` rows via a real `ForeignKey(on_delete=CASCADE)` — no separate query needed, unlike `JournalEntry` above — so submitted content reports don't outlive the account that filed them.
+**DELETE `/api/accounts/delete-account/`** (self-service, requires auth) — Deletes the Firebase identity (`firebase_admin.auth.delete_user`) first, then all matching `therapist.JournalEntry` rows, then the local Django row (`user.delete()`, which also removes saved weekly letters). If the Firebase-side call fails, the request returns `502` with `"We couldn't delete your account just now, and nothing was removed. Please try again in a bit."` and nothing else is deleted (no orphaned Firebase identity, retryable). The one exception is Firebase's `UserNotFoundError`: the identity is already gone, which is the outcome we want, so it's logged as a warning and the local data is deleted anyway. This applies to all three deletion paths (API, admin action, `delete_user_by_email`), since they share `delete_user_account()`. That final `user.delete()` also cascades to the user's `therapist.ContentReport` rows via a real `ForeignKey(on_delete=CASCADE)` — no separate query needed, unlike `JournalEntry` above — so submitted content reports don't outlive the account that filed them.
 
 **Web-based deletion request** (no app access required) — The privacy policy (`/privacy/`) promises a way to request deletion for users who can't open the app. That promise is backed by `accounts.services.delete_user_account()` — the exact same function the API endpoint calls — exposed as a management command:
 
@@ -538,15 +521,13 @@ python manage.py delete_user_by_email someone@example.com
 
 Both paths share one implementation, so there's no risk of the manual path doing something different (or less complete) than the in-app one.
 
-**Weekly letter cache warm-up** — `therapist/management/commands/generate_weekly_letters.py` pre-generates Luna's weekly letter (via `therapist/services.py::warm_weekly_letter_cache()`) for every user whose letter is unlocked, populating `generate_weekly_letter()`'s 24-hour cache ahead of time:
+**Nightly weekly letters** — `therapist/management/commands/generate_weekly_letters.py` writes and saves the letter for every account whose week just ended with at least one chat, so the app gets it without waiting on Groq:
 
 ```bash
 python manage.py generate_weekly_letters
 ```
 
-The job pauses 20 seconds after each live request and uses at most 30 of the 90 daily Groq requests; anyone left over gets their letter generated when they open it.
-
-Intended to run nightly via Railway Cron, so that when a user actually opens `GET /api/companion/weekly-letter/` during the day, it serves from cache instead of making a live Groq call. It shares `build_weekly_letter_context()` with the live endpoint, so the warmed cache entry is generated from the exact same data the endpoint would otherwise compute itself.
+The job pauses 20 seconds after each Groq request and uses at most 30 of the 90 daily requests; anyone left over gets their letter generated when they open it. Older weeks nobody opened are only written on demand. Intended to run nightly via Railway Cron.
 
 ---
 
@@ -605,10 +586,10 @@ lueur-backend/
 │   └── asgi.py
 ├── therapist/
 │   ├── models.py          # JournalEntry (entry_type + payload for non-chat activities), ContentReport (moderation reports)
-│   ├── views.py           # GenerateResponseAPIView, AllHistoryAPIView, WeeklyLetterAPIView, ActivityEntryAPIView, ReportContentView, calculate_streak()
+│   ├── views.py           # GenerateResponseAPIView, AllHistoryAPIView, WeeklyLetterAPIView, ActivityEntryAPIView, ReportContentView
 │   ├── serializers.py     # JournalEntrySerializer, JournalEntryCreateSerializer, ActivityEntryCreateSerializer, ContentReportSerializer (no user_id field)
 │   ├── ai_model.py        # Groq integration — generate_ai_response() (raises LunaUnavailable on a budget miss), generate_weekly_letter(), cumulative memory update, shared _call_groq() retry helper
-│   ├── services.py        # build_weekly_letter_context(), warm_weekly_letter_cache(), clear_weekly_letter_cache() — shared by the weekly-letter/delete-all views and generate_weekly_letters
+│   ├── services.py        # weekly letter cycle (get_weekly_letter(), pregenerate_weekly_letter()) and calculate_streak()
 │   ├── luna_prompts.py    # LunaPromptProvider — language/gender-aware prompts, apply_gender_variant(), placeholder safety checks
 │   ├── crisis.py          # contains_crisis_language(), CRISIS_RESPONSE — English crisis detection (slang + narrow safe phrases)
 │   ├── crisis_ar.py       # contains_crisis_language_ar(), normalize_ar() — Arabic crisis detection (sibling module, runs alongside crisis.py)
@@ -619,7 +600,7 @@ lueur-backend/
 │   ├── management/commands/
 │   │   ├── check_luna_prompts.py       # Fails if any Arabic Luna prompt is still placeholder text
 │   │   ├── check_crisis_ar_keywords.py # Fails if the Arabic crisis keyword list is still placeholder text
-│   │   └── generate_weekly_letters.py  # Nightly (Railway Cron) cache warm-up for the weekly-letter endpoint
+│   │   └── generate_weekly_letters.py  # Nightly (Railway Cron) weekly letter generation
 │   ├── tests.py
 │   └── migrations/
 ├── accounts/
@@ -717,7 +698,7 @@ No non-staff account can reach `/admin/` — access is gated by Django's standar
 
 ```bash
 python manage.py test           # full suite (234 tests as of Oct 2026 — check runner output for current count)
-python manage.py test therapist # generate/history/weekly-letter/activity/report, history validation + trimming, unsaved fallbacks, entry deletion (single + bulk, incl. memory/letter-cache reset and the 5/min throttle), bilingual crisis detection, cumulative memory, tone rule, localization, streak calc
+python manage.py test therapist # generate/history/weekly-letter/activity/report, history validation + trimming, unsaved fallbacks, entry deletion (single + bulk, incl. memory/saved-letter reset and the 5/min throttle), bilingual crisis detection, cumulative memory, tone rule, localization, streak calc
 python manage.py test accounts  # profile, preferred_language/gender, delete-account (incl. Firebase UserNotFoundError vs real errors on every path), verify, delete_user_by_email command
 ```
 

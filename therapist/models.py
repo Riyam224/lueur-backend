@@ -67,3 +67,29 @@ class ContentReport(models.Model):
 
     def __str__(self):
         return f"{self.user_id} | {self.reason} - {self.reported_text[:20]}".strip()
+
+
+class WeeklyLetter(models.Model):
+    """Luna's letter for one week of an account: week N covers days 7(N-1)
+    to 7N after User.created_at. Written once and never regenerated. The
+    stats are saved with it so they keep describing the same week."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="weekly_letters"
+    )
+    week_number = models.PositiveIntegerField()
+    text = models.TextField()
+    entry_count = models.PositiveIntegerField()
+    dominant_emoji = models.CharField(max_length=10, blank=True, default="")
+    streak = models.PositiveIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.user_id} | week {self.week_number}"
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "week_number"], name="therapist_one_letter_per_week"
+            ),
+        ]

@@ -999,7 +999,7 @@ footer {
         <div class="mth m-delete">DELETE</div>
         <div>
           <div class="ep-path">/api/v1/companion/entries/delete-all/</div>
-          <div class="ep-desc">Permanently deletes every journal entry owned by the authenticated user — and clears what Luna remembers about them (memory note and cached weekly letter). Requires <code>{"confirm": true}</code> in the body — missing or false returns 400 without deleting anything. Rate-limited to 5/minute per user given how destructive it is.</div>
+          <div class="ep-desc">Permanently deletes every journal entry owned by the authenticated user — and clears what Luna remembers about them (memory note and saved weekly letters). Requires <code>{"confirm": true}</code> in the body — missing or false returns 400 without deleting anything. Rate-limited to 5/minute per user given how destructive it is.</div>
           <div class="ep-pills">
             <span class="pill">Body: confirm</span>
             <span class="pill pill-p">Auth: Bearer token</span>
@@ -1071,11 +1071,11 @@ footer {
         <div class="mth m-get">GET</div>
         <div>
           <div class="ep-path">/api/v1/companion/weekly-letter/</div>
-          <div class="ep-desc">A short, warm note from Luna about the authenticated user's last 7 days — a couple of things they shared and some encouragement for the week ahead, never a mood analysis, and nothing heavy brought up. Unlocks after your first week, with chats on at least 3 days in the past 7. Returns the 2–3 paragraph note plus stats (dominant emoji, streak).</div>
+          <div class="ep-desc">A short, warm note from Luna about one week of the authenticated user's life — a couple of things they shared and some encouragement, never a mood analysis, and nothing heavy brought up. Weeks are counted from sign-up; each letter unlocks when its week ends, needs at least one chat in it, and stays until the next one is ready. Returns the note plus that week's stats.</div>
           <div class="ep-pills">
             <span class="pill pill-p">Auth: Bearer token</span>
             <span class="pill pill-g">Returns: letter + stats</span>
-            <span class="pill">Min: 3 chat days, account 7d old</span>
+            <span class="pill">One letter per account week</span>
           </div>
         </div>
         <div class="ep-badge">💌 Weekly</div>

@@ -1,5 +1,6 @@
 import logging
 
+from django.db import transaction
 from firebase_admin import auth as firebase_auth_admin
 
 from therapist.models import JournalEntry
@@ -37,5 +38,9 @@ def delete_user_account(user):
                 user.firebase_uid,
             )
 
-    JournalEntry.objects.filter(user_id=str(user.id)).delete()
-    user.delete()
+    with transaction.atomic():
+        # Lock the row first, so a weekly letter being saved right now either
+        # commits before the delete (and cascades) or finds no account.
+        type(user).objects.select_for_update().filter(pk=user.pk).first()
+        JournalEntry.objects.filter(user_id=str(user.id)).delete()
+        user.delete()  # saved weekly letters cascade

@@ -1,11 +1,9 @@
-import hashlib
 import logging
 import os
 import threading
 import time
 
 import requests
-from django.core.cache import cache
 from django.db import connections, transaction
 from django.utils import timezone
 
@@ -25,7 +23,6 @@ from .models import JournalEntry
 
 logger = logging.getLogger(__name__)
 
-WEEKLY_LETTER_CACHE_TIMEOUT = 60 * 60 * 24  # 24 hours
 WEEKLY_LETTER_MAX_TOKENS = 700
 HISTORY_WINDOW = 8
 SESSION_END_TAG = "[SESSION_END]"
@@ -289,25 +286,10 @@ def trigger_memory_update(
     ).start()
 
 
-def _weekly_letter_cache_key(formatted_entries, entries_count, dominant_emoji, preferred_language, gender):
-    # preferred_language/gender are part of the key because they change the
-    # rendered prompt — without this, a cached English letter could be
-    # served to a user who prefers Arabic (or vice versa).
-    raw = f"{formatted_entries}|{entries_count}|{dominant_emoji}|{preferred_language}|{gender}".encode()
-    return "groq:weekly_letter:" + hashlib.sha256(raw).hexdigest()
-
-
 def generate_weekly_letter(
     formatted_entries, entries_count, dominant_emoji, preferred_language=None, gender=None,
     source=SOURCE_CHAT,
 ):
-    cache_key = _weekly_letter_cache_key(
-        formatted_entries, entries_count, dominant_emoji, preferred_language, gender
-    )
-    cached_letter = cache.get(cache_key)
-    if cached_letter is not None:
-        return cached_letter
-
     system_prompt = LunaPromptProvider.get_weekly_letter_prompt(preferred_language, gender)
     payload = {
         "model": GROQ_MODEL,
@@ -324,6 +306,4 @@ def generate_weekly_letter(
             },
         ],
     }
-    letter = _call_groq(payload, source=source)
-    cache.set(cache_key, letter, timeout=WEEKLY_LETTER_CACHE_TIMEOUT)
-    return letter
+    return _call_groq(payload, source=source)

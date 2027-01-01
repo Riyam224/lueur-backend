@@ -261,19 +261,20 @@ class TherapistAuthIsolationTests(TestCase):
             ai_response="AI response",
         )
         User.objects.filter(pk=user_a.pk).update(created_at=timezone.now() - timedelta(days=8))
-        for days in (1, 2):
-            _entry_at(user_a.id, timedelta(days=days))
+        JournalEntry.objects.filter(user_id=str(user_a.id)).update(
+            created_at=timezone.now() - timedelta(days=3)
+        )
 
         response = self.client.get(
             "/api/companion/weekly-letter/", **_auth_header("user-a")
         )
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data["stats"]["entry_count"], 4)
+        self.assertEqual(response.data["stats"]["entry_count"], 2)
         self.assertEqual(response.data["stats"]["dominant_emoji"], "😊")
         self.assertEqual(response.data["letter"], "Weekly letter")
         self.assertTrue(mock_post.called)
 
-    @patch("therapist.views.generate_weekly_letter")
+    @patch("therapist.services.generate_weekly_letter")
     def test_weekly_letter_redacts_crisis_entries_before_sending_to_groq(
         self, mock_generate_letter
     ):
@@ -297,7 +298,9 @@ class TherapistAuthIsolationTests(TestCase):
             ai_response="AI response",
         )
         User.objects.filter(pk=user_a.pk).update(created_at=timezone.now() - timedelta(days=8))
-        _chats_on_days(user_a.id, 1, 2)
+        JournalEntry.objects.filter(user_id=str(user_a.id)).update(
+            created_at=timezone.now() - timedelta(days=3)
+        )
 
         response = self.client.get(
             "/api/companion/weekly-letter/", **_auth_header("user-crisis")
@@ -1174,10 +1177,7 @@ class DeleteAllResetsMemoryAndLetterCacheTests(TestCase):
         self.client.get("/api/companion/history/", **_auth_header(uid))
         return User.objects.get(firebase_uid=uid)
 
-    def test_delete_all_resets_memory_and_clears_cached_letter(self):
-        from .ai_model import _weekly_letter_cache_key
-        from .services import build_weekly_letter_context
-
+    def test_delete_all_resets_memory(self):
         user = self._user("user-a")
         user.memory_summary = "Has been stressed about exams."
         user.memory_updated_at = timezone.now()
@@ -1186,13 +1186,6 @@ class DeleteAllResetsMemoryAndLetterCacheTests(TestCase):
         user.save()
         JournalEntry.objects.create(user_id=str(user.id), emoji="😊", thoughts="a1")
         JournalEntry.objects.create(user_id=str(user.id), emoji="😢", thoughts="a2")
-
-        context = build_weekly_letter_context(str(user.id))
-        key = _weekly_letter_cache_key(
-            context["formatted_entries"], context["entries_count"],
-            context["dominant_emoji"], "ar", "female",
-        )
-        cache.set(key, "cached letter")
 
         response = self.client.delete(
             "/api/companion/entries/delete-all/",
@@ -1205,7 +1198,6 @@ class DeleteAllResetsMemoryAndLetterCacheTests(TestCase):
         user.refresh_from_db()
         self.assertEqual(user.memory_summary, "")
         self.assertIsNone(user.memory_updated_at)
-        self.assertIsNone(cache.get(key))
 
     def test_delete_all_leaves_other_users_memory_alone(self):
         user_a = self._user("user-a")
@@ -1699,22 +1691,19 @@ class DeleteAllEndToEndTests(TestCase):
             JournalEntry.objects.create(user_id=str(user.id), emoji="😊", thoughts=f"{uid}{i}")
         return user
 
-    def _cache_letter(self, user):
-        from .ai_model import _weekly_letter_cache_key
-        from .services import build_weekly_letter_context
+    def _save_letter(self, user):
+        from .models import WeeklyLetter
 
-        c = build_weekly_letter_context(str(user.id))
-        key = _weekly_letter_cache_key(
-            c["formatted_entries"], c["entries_count"], c["dominant_emoji"],
-            user.preferred_language, user.gender,
+        return WeeklyLetter.objects.create(
+            user=user, week_number=1, text=f"letter for {user.firebase_uid}",
+            entry_count=3, dominant_emoji="😊", streak=1,
         )
-        cache.set(key, f"letter for {user.firebase_uid}")
-        return key
 
     def test_full_flow(self):
         alice = self._user("alice", preferred_language="ar", gender="female")
         bob = self._user("bob")
-        alice_key, bob_key = self._cache_letter(alice), self._cache_letter(bob)
+        self._save_letter(alice)
+        self._save_letter(bob)
 
         self.assertEqual(self.client.delete(self.URL, **_auth_header("alice")).status_code, 400)
         self.assertEqual(
@@ -1733,11 +1722,11 @@ class DeleteAllEndToEndTests(TestCase):
         self.assertFalse(JournalEntry.objects.filter(user_id=str(alice.id)).exists())
         self.assertEqual(alice.memory_summary, "")
         self.assertIsNone(alice.memory_updated_at)
-        self.assertIsNone(cache.get(alice_key))
+        self.assertFalse(_saved_letters(alice.id).exists())
         self.assertEqual(JournalEntry.objects.filter(user_id=str(bob.id)).count(), 3)
         self.assertEqual(bob.memory_summary, "bob memory")
         self.assertIsNotNone(bob.memory_updated_at)
-        self.assertEqual(cache.get(bob_key), "letter for bob")
+        self.assertEqual(_saved_letters(bob.id).get().text, "letter for bob")
 
         # Bob's token only ever touches Bob's rows.
         JournalEntry.objects.create(user_id=str(alice.id), emoji="😊", thoughts="new")
@@ -1964,7 +1953,10 @@ class ArabicCrisisRedactionTests(TestCase):
         for thoughts in (AR_CRISIS_TEXT, "كان يوماً جميلاً"):
             JournalEntry.objects.create(user_id="7", emoji="😔", thoughts=thoughts)
 
-        formatted = build_weekly_letter_context("7")["formatted_entries"]
+        now = timezone.now()
+        formatted = build_weekly_letter_context(
+            "7", now - timedelta(days=7), now + timedelta(minutes=1)
+        )["formatted_entries"]
 
         self.assertNotIn(AR_CRISIS_TEXT, formatted)
         self.assertIn("(a difficult moment)", formatted)
@@ -2281,18 +2273,11 @@ class WeeklyLetterBudgetTests(_WeeklyLetterGroqMixin, TestCase):
         self.assertEqual(payload["max_tokens"], 700)
         self.assertEqual(payload["reasoning_effort"], "low")
 
-    def test_cached_letter_uses_no_budget(self):
-        self._generate()
-        self._generate()
-
-        self.assertEqual(self._free_slots_this_minute(), 7)
-
 
 class WeeklyLetterCronTests(_WeeklyLetterGroqMixin, TestCase):
     def _users_with_entries(self, count):
         for number in range(count):
-            user = _user_aged(f"cron-{number}", timedelta(days=8))
-            _chats_on_days(user.id, 0, 1, 2)
+            _entry_in_week(_user_aged(f"cron-{number}", timedelta(days=8)), 1)
 
     def _run(self):
         from io import StringIO
@@ -2312,7 +2297,7 @@ class WeeklyLetterCronTests(_WeeklyLetterGroqMixin, TestCase):
         self.assertEqual(self.mock_post.call_count, 3)
         self.assertEqual(self.now - started, 60)
 
-    def test_cron_does_not_pause_for_a_cached_letter(self):
+    def test_cron_does_not_pause_for_a_saved_letter(self):
         self._users_with_entries(3)
         self._run()
         started = self.now
@@ -2327,7 +2312,7 @@ class WeeklyLetterCronTests(_WeeklyLetterGroqMixin, TestCase):
         output = self._run()
 
         self.assertEqual(self.mock_post.call_count, 30)
-        self.assertIn("30 warmed", output)
+        self.assertIn("30 generated", output)
         self.assertIn("daily share", output)
 
 
@@ -2345,7 +2330,8 @@ class WeeklyLetterContextTests(TestCase):
     def _context(self):
         from .services import build_weekly_letter_context
 
-        return build_weekly_letter_context("5")
+        now = timezone.now()
+        return build_weekly_letter_context("5", now - timedelta(days=7), now)
 
     def _chats(self, count, emoji="😊", first_age_minutes=1000, label="chat"):
         for i in range(count):
@@ -2409,7 +2395,8 @@ class WeeklyLetterContextTests(TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Weekly letter unlock: account at least 7 x 24h old AND chats on 3 days.
+# Weekly letter cycle: fixed 7-day weeks counted from User.created_at.
+# Letter N covers days 7(N-1) to 7N and unlocks when that week ends.
 # ---------------------------------------------------------------------------
 def _user_aged(uid, age):
     from accounts.models import User
@@ -2420,12 +2407,28 @@ def _user_aged(uid, age):
     return user
 
 
-def _chats_on_days(user_id, *days_ago):
-    for days in days_ago:
-        _entry_at(user_id, timedelta(days=days), thoughts=f"user {user_id} day {days}")
+def _entry_in_week(user, week, day=1, emoji="😊", thoughts=None, entry_type="mood_chat"):
+    """An entry `day` days into the user's week number `week` (1-based)."""
+    entry = JournalEntry.objects.create(
+        user_id=str(user.id), emoji=emoji, entry_type=entry_type,
+        thoughts=thoughts or f"week {week} day {day}",
+    )
+    JournalEntry.objects.filter(pk=entry.pk).update(
+        created_at=user.created_at + timedelta(days=7 * (week - 1) + day)
+    )
+    return entry
 
 
-class WeeklyLetterUnlockTests(TestCase):
+def _saved_letters(user_id=None):
+    from .models import WeeklyLetter
+
+    letters = WeeklyLetter.objects.all()
+    return letters.filter(user_id=user_id) if user_id else letters
+
+
+class _LetterGroqMixin:
+    """Groq is mocked; each call answers "letter 1", "letter 2", and so on."""
+
     URL = "/api/v1/companion/weekly-letter/"
 
     def setUp(self):
@@ -2433,90 +2436,296 @@ class WeeklyLetterUnlockTests(TestCase):
         self.addCleanup(cache.clear)
         self.client = APIClient()
         patcher = patch("core.firebase_auth.auth.verify_id_token")
-        patcher.start().return_value = {"uid": "unlock", "email": "unlock@example.com"}
+        patcher.start().return_value = {"uid": "cycle", "email": "cycle@example.com"}
         self.addCleanup(patcher.stop)
-        patcher = patch("therapist.ai_model.requests.post", return_value=_GroqReply())
+        patcher = patch("therapist.ai_model.requests.post", side_effect=self._reply)
         self.mock_post = patcher.start()
         self.addCleanup(patcher.stop)
+        self.during_groq = None
+
+    def _reply(self, *args, **kwargs):
+        if self.during_groq:
+            self.during_groq()
+        content = f"letter {self.mock_post.call_count}"
+
+        class Reply(_GroqReply):
+            def json(self):
+                return {"choices": [{"message": {"content": content}}]}
+
+        return Reply()
 
     def _get(self):
-        response = self.client.get(self.URL, **_auth_header("unlock"))
+        response = self.client.get(self.URL, **_auth_header("cycle"))
         self.assertEqual(response.status_code, 200)
         return response.data
 
-    def _assert_locked(self, data, entry_count):
-        self.assertIsNone(data["letter"])
-        self.assertEqual(data["reason"], "not_enough_entries")
-        self.assertEqual(data["stats"]["entry_count"], entry_count)
-        self.mock_post.assert_not_called()
+    def _assert_still_week_one(self, user, data, before):
+        """Same letter and stats; the dates are compared against the account's
+        creation, which _age() moves."""
+        self.assertEqual(data["letter"], before["letter"])
+        for key in ("entry_count", "dominant_emoji", "streak"):
+            self.assertEqual(data["stats"][key], before["stats"][key])
+        self.assertEqual(data["stats"]["week_start"], user.created_at.strftime("%Y-%m-%d"))
 
-    def test_week_old_account_with_chats_on_3_days_gets_a_letter(self):
-        user = _user_aged("unlock", timedelta(days=7))
-        _chats_on_days(user.id, 0, 1, 2)
+    def _age(self, user, age):
+        """Moves the account and its entries back in time together."""
+        from accounts.models import User
 
-        self.assertEqual(self._get()["letter"], "hey")
-        self.assertEqual(self.mock_post.call_count, 1)
+        shift = age - (timezone.now() - user.created_at)
+        User.objects.filter(pk=user.pk).update(created_at=user.created_at - shift)
+        for entry in JournalEntry.objects.filter(user_id=str(user.id)):
+            JournalEntry.objects.filter(pk=entry.pk).update(created_at=entry.created_at - shift)
+        user.refresh_from_db()
 
-    def test_account_just_under_7_times_24h_old_is_locked(self):
-        user = _user_aged("unlock", timedelta(days=7) - timedelta(minutes=1))
-        _chats_on_days(user.id, 0, 1, 2)
 
-        self._assert_locked(self._get(), entry_count=3)
-
-    def test_chats_on_only_2_days_is_locked(self):
-        user = _user_aged("unlock", timedelta(days=30))
-        _chats_on_days(user.id, 0, 0, 0, 1, 1)
-
-        self._assert_locked(self._get(), entry_count=5)
-
-    def test_activity_days_do_not_count_toward_the_3_days(self):
-        user = _user_aged("unlock", timedelta(days=30))
-        _chats_on_days(user.id, 0, 1)
-        _entry_at(user.id, timedelta(days=2), entry_type="breathing")
-
-        self._assert_locked(self._get(), entry_count=3)
-
-    def test_chats_older_than_7_days_do_not_count(self):
-        user = _user_aged("unlock", timedelta(days=30))
-        _chats_on_days(user.id, 0, 1, 8)
-
-        self._assert_locked(self._get(), entry_count=2)
-
-    def test_locked_response_without_entries_still_has_full_stats(self):
-        _user_aged("unlock", timedelta(days=30))
+class WeeklyCycleTests(_LetterGroqMixin, TestCase):
+    def test_no_letter_before_the_first_week_ends(self):
+        user = _user_aged("cycle", timedelta(days=7) - timedelta(minutes=1))
+        _entry_in_week(user, 1)
 
         data = self._get()
 
-        self._assert_locked(data, entry_count=0)
-        self.assertEqual(data["stats"]["dominant_emoji"], "")
-        self.assertEqual(data["stats"]["streak"], 0)
+        self.assertIsNone(data["letter"])
+        self.assertEqual(data["reason"], "not_enough_entries")
+        self.mock_post.assert_not_called()
+
+    def test_without_a_letter_stats_describe_the_week_in_progress(self):
+        user = _user_aged("cycle", timedelta(days=10))
+        _entry_in_week(user, 2, day=1)
+
+        stats = self._get()["stats"]
+
+        start = user.created_at + timedelta(days=7)
+        self.assertEqual(stats["entry_count"], 1)
+        self.assertEqual(stats["week_start"], start.strftime("%Y-%m-%d"))
+        self.assertEqual(stats["week_end"], (start + timedelta(days=7)).strftime("%Y-%m-%d"))
+
+    def test_one_chat_unlocks_the_letter_when_the_week_ends(self):
+        user = _user_aged("cycle", timedelta(days=7))
+        _entry_in_week(user, 1)
+
+        self.assertEqual(self._get()["letter"], "letter 1")
+
+    def test_stats_describe_the_week_of_the_letter(self):
+        user = _user_aged("cycle", timedelta(days=10))
+        _entry_in_week(user, 1, day=5, emoji="😢")
+        _entry_in_week(user, 1, day=6, emoji="", entry_type="breathing")
+        _entry_in_week(user, 2, day=1, emoji="😡")
+
+        stats = self._get()["stats"]
+
+        self.assertEqual(stats["entry_count"], 2)
+        self.assertEqual(stats["dominant_emoji"], "😢")
+        self.assertEqual(stats["streak"], 2)  # as the week ended
+        self.assertEqual(stats["week_start"], user.created_at.strftime("%Y-%m-%d"))
+
+    def test_only_that_weeks_entries_reach_the_prompt(self):
+        user = _user_aged("cycle", timedelta(days=16))
+        _entry_in_week(user, 1, thoughts="old news")
+        _entry_in_week(user, 2, thoughts="this one")
+        _entry_in_week(user, 3, thoughts="too new")
+
+        self._get()
+
+        prompt = self.mock_post.call_args.kwargs["json"]["messages"][1]["content"]
+        self.assertIn("this one", prompt)
+        self.assertNotIn("old news", prompt)
+        self.assertNotIn("too new", prompt)
+
+    def test_same_text_is_returned_with_a_single_groq_call(self):
+        user = _user_aged("cycle", timedelta(days=8))
+        _entry_in_week(user, 1)
+
+        first, second = self._get(), self._get()
+
+        self.assertEqual(first, second)
+        self.assertEqual(self.mock_post.call_count, 1)
+
+    def test_next_letter_replaces_it_when_the_next_week_ends(self):
+        user = _user_aged("cycle", timedelta(days=8))
+        _entry_in_week(user, 1)
+        _entry_in_week(user, 2, day=0)
+        self._get()
+
+        self._age(user, timedelta(days=14))
+
+        self.assertEqual(self._get()["letter"], "letter 2")
+
+    def test_week_without_a_chat_keeps_the_previous_letter_and_its_stats(self):
+        user = _user_aged("cycle", timedelta(days=8))
+        _entry_in_week(user, 1)
+        before = self._get()
+
+        self._age(user, timedelta(days=15))
+        _entry_in_week(user, 2, entry_type="breathing")
+
+        self._assert_still_week_one(user, self._get(), before)
+        self.assertEqual(self.mock_post.call_count, 1)
+
+    def test_a_week_nobody_opened_is_written_later(self):
+        user = _user_aged("cycle", timedelta(days=30))
+        _entry_in_week(user, 2)
+
+        data = self._get()
+
+        self.assertEqual(data["letter"], "letter 1")
         self.assertEqual(
-            set(data["stats"]),
-            {"entry_count", "dominant_emoji", "streak", "week_start", "week_end"},
+            data["stats"]["week_start"],
+            (user.created_at + timedelta(days=7)).strftime("%Y-%m-%d"),
         )
 
-    def test_delete_all_clears_a_cached_letter_while_locked(self):
-        from .ai_model import _weekly_letter_cache_key
-        from .services import build_weekly_letter_context
 
-        user = _user_aged("unlock", timedelta(days=1))
-        _chats_on_days(user.id, 0, 0)
-        context = build_weekly_letter_context(str(user.id))
-        key = _weekly_letter_cache_key(
-            context["formatted_entries"], context["entries_count"],
-            context["dominant_emoji"], user.preferred_language, user.gender,
-        )
-        cache.set(key, "cached letter")
+class WeeklyCycleFailureTests(_LetterGroqMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = _user_aged("cycle", timedelta(days=8))
+        _entry_in_week(self.user, 1)
+        _entry_in_week(self.user, 2, day=0)
+        patcher = patch("therapist.ai_model.time.sleep")
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-        self.client.delete(
+    def _break_groq(self):
+        self.mock_post.side_effect = requests.ConnectionError("down")
+
+    def test_previous_letter_stays_while_the_next_one_fails(self):
+        before = self._get()
+        self._age(self.user, timedelta(days=14))
+        self._break_groq()
+
+        self._assert_still_week_one(self.user, self._get(), before)
+
+    def test_first_letter_failing_returns_null_without_a_reason(self):
+        self._break_groq()
+
+        data = self._get()
+
+        self.assertIsNone(data["letter"])
+        self.assertNotIn("reason", data)
+        self.assertIn("entry_count", data["stats"])
+
+    def test_failed_letter_is_not_retried_on_the_next_request(self):
+        self._break_groq()
+        self._get()
+        calls = self.mock_post.call_count
+
+        self._get()
+
+        self.assertEqual(self.mock_post.call_count, calls)
+
+    def test_letter_is_tried_again_once_the_cooldown_expires(self):
+        self._break_groq()
+        self._get()
+        cache.clear()  # the cooldown is a cache entry with a timeout
+        self.mock_post.side_effect = self._reply
+
+        self.assertIsNotNone(self._get()["letter"])
+
+    def test_a_budget_miss_does_not_start_a_cooldown(self):
+        with patch("therapist.ai_model.check_and_reserve_budget_with_retry", return_value=False):
+            self.assertIsNone(self._get()["letter"])
+
+        self.assertEqual(self._get()["letter"], "letter 1")
+
+    def test_a_request_during_generation_does_not_call_groq_again(self):
+        from .services import get_weekly_letter
+
+        seen = []
+        self.during_groq = lambda: seen.append(get_weekly_letter(self.user)[0])
+
+        self._get()
+
+        self.assertEqual(seen, [None])
+        self.assertEqual(self.mock_post.call_count, 1)
+
+
+class WeeklyLetterDeletionTests(_LetterGroqMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = _user_aged("cycle", timedelta(days=8))
+        self.entry = _entry_in_week(self.user, 1)
+        patcher = patch("accounts.services.firebase_auth_admin.delete_user")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _delete_all(self):
+        response = self.client.delete(
             "/api/v1/companion/entries/delete-all/", {"confirm": True},
-            format="json", **_auth_header("unlock"),
+            format="json", **_auth_header("cycle"),
         )
+        self.assertEqual(response.status_code, 200)
 
-        self.assertIsNone(cache.get(key))
+    def _delete_account(self):
+        from accounts.models import User
+        from accounts.services import delete_user_account
+
+        delete_user_account(User.objects.get(pk=self.user.pk))
+
+    def test_delete_all_removes_saved_letters(self):
+        self._get()
+
+        self._delete_all()
+
+        self.assertFalse(_saved_letters(self.user.id).exists())
+        self.assertIsNone(self._get()["letter"])
+
+    def test_delete_all_leaves_other_users_letters(self):
+        from .services import get_weekly_letter
+
+        other = _user_aged("other", timedelta(days=8))
+        _entry_in_week(other, 1)
+        get_weekly_letter(other)
+
+        self._delete_all()
+
+        self.assertTrue(_saved_letters(other.id).exists())
+
+    def test_delete_all_during_generation_saves_nothing(self):
+        self.during_groq = self._delete_all
+
+        data = self._get()
+
+        self.assertIsNone(data["letter"])
+        self.assertFalse(_saved_letters().exists())
+
+    def test_delete_all_before_the_entries_are_read_makes_no_letter(self):
+        from . import services
+
+        build = services.build_weekly_letter_context
+
+        def delete_then_build(*args):
+            self._delete_all()
+            return build(*args)
+
+        with patch.object(services, "build_weekly_letter_context", delete_then_build):
+            services.get_weekly_letter(self.user)
+
+        self.mock_post.assert_not_called()
+        self.assertFalse(_saved_letters().exists())
+
+    def test_entry_deleted_during_generation_saves_nothing(self):
+        self.during_groq = self.entry.delete
+
+        self.assertIsNone(self._get()["letter"])
+        self.assertFalse(_saved_letters().exists())
+
+    def test_account_deletion_removes_saved_letters(self):
+        self._get()
+
+        self._delete_account()
+
+        self.assertFalse(_saved_letters().exists())
+
+    def test_account_deletion_during_generation_saves_nothing(self):
+        from .services import get_weekly_letter
+
+        self.during_groq = self._delete_account
+
+        self.assertIsNone(get_weekly_letter(self.user)[0])
+        self.assertFalse(_saved_letters().exists())
 
 
-class WeeklyLetterCronUnlockTests(_WeeklyLetterGroqMixin, TestCase):
+class WeeklyLetterCronCycleTests(_WeeklyLetterGroqMixin, TestCase):
     def _run(self):
         from io import StringIO
 
@@ -2524,23 +2733,31 @@ class WeeklyLetterCronUnlockTests(_WeeklyLetterGroqMixin, TestCase):
 
         call_command("generate_weekly_letters", stdout=StringIO())
 
-    def test_cron_skips_a_new_account(self):
-        _chats_on_days(_user_aged("new", timedelta(days=2)).id, 0, 1, 2)
+    def test_cron_saves_the_letter_for_the_week_that_just_ended(self):
+        user = _user_aged("ready", timedelta(days=8))
+        _entry_in_week(user, 1)
+
+        self._run()
+
+        self.assertEqual([l.week_number for l in _saved_letters(user.id)], [1])
+
+    def test_cron_skips_a_first_week_still_in_progress(self):
+        _entry_in_week(_user_aged("new", timedelta(days=3)), 1)
 
         self._run()
 
         self.mock_post.assert_not_called()
 
-    def test_cron_skips_chats_on_only_2_days(self):
-        _chats_on_days(_user_aged("quiet", timedelta(days=30)).id, 0, 1, 1)
+    def test_cron_leaves_older_weeks_to_the_next_app_open(self):
+        _entry_in_week(_user_aged("away", timedelta(days=22)), 2, day=6)
 
         self._run()
 
         self.mock_post.assert_not_called()
 
     def test_cron_skips_entries_without_an_account(self):
-        _chats_on_days("999", 0, 1, 2)
-        _chats_on_days("legacy-client-id", 0, 1, 2)
+        for user_id in ("999", "legacy-client-id"):
+            JournalEntry.objects.create(user_id=user_id, emoji="😊", thoughts="orphan")
 
         self._run()
 

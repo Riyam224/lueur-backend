@@ -11,15 +11,16 @@ from drf_spectacular.utils import (
 )
 from .ai_model import (
     generate_ai_response,
-    generate_weekly_letter,
     LunaUnavailable,
     SESSION_END_TAG,
     trigger_memory_update,
 )
 from .services import (
     build_weekly_letter_context,
-    clear_weekly_letter_cache,
-    is_weekly_letter_unlocked,
+    calculate_streak,
+    completed_weeks,
+    get_weekly_letter,
+    week_bounds,
 )
 from .crisis import contains_crisis_language
 from .crisis_ar import contains_crisis_language_ar
@@ -31,10 +32,9 @@ from .serializers import (
     ActivityEntryCreateSerializer,
     ContentReportSerializer,
 )
-from datetime import timedelta
 from django.db import transaction
 from django.utils import timezone
-from .models import JournalEntry
+from .models import JournalEntry, WeeklyLetter
 from accounts.models import User
 from rest_framework.throttling import ScopedRateThrottle
 from .throttles import LunaChatRateThrottle, DeleteAllJournalEntriesRateThrottle
@@ -364,8 +364,8 @@ class DeleteAllJournalEntriesAPIView(APIView):
         summary="Delete all journal entries",
         description="""
 Permanently deletes every journal entry owned by the authenticated user,
-and also clears Luna's stored memory of them and their cached weekly
-letter. Requires `{"confirm": true}` in the request body to avoid accidental
+and also removes their saved weekly letters and clears Luna's stored
+memory of them. Requires `{"confirm": true}` in the request body to avoid accidental
 bulk deletion.
         """,
         request={
@@ -389,48 +389,17 @@ bulk deletion.
             )
 
         user_id = str(request.user.id)
-        # Must run before the entries are gone — the cache key is derived
-        # from their content.
-        clear_weekly_letter_cache(
-            user_id, request.user.preferred_language, request.user.gender
-        )
         with transaction.atomic():
+            # Lock the user row first: a weekly letter being saved right now
+            # either commits before this and is deleted, or sees no entries.
+            User.objects.select_for_update().filter(pk=request.user.pk).first()
             deleted_count, _ = JournalEntry.objects.filter(user_id=user_id).delete()
+            WeeklyLetter.objects.filter(user_id=request.user.pk).delete()
             User.objects.filter(pk=request.user.pk).update(
                 memory_summary="", memory_updated_at=None
             )
         return Response({"deleted_count": deleted_count}, status=status.HTTP_200_OK)
 
-
-def calculate_streak(user_id, now=None):
-    # Intentionally unfiltered by entry_type — any activity (mood_chat,
-    # breathing, sudoku, drawing, letter_read) counts toward the streak,
-    # per product decision. Do not add an entry_type filter here.
-    now = now or timezone.now()
-    today = timezone.localtime(now).date()
-
-    dates = sorted(
-        {
-            timezone.localtime(dt).date()
-            for dt in JournalEntry.objects.filter(user_id=str(user_id)).values_list(
-                "created_at", flat=True
-            )
-        },
-        reverse=True,
-    )
-    if not dates:
-        return 0
-    if (today - dates[0]).days > 1:
-        return 0
-
-    streak, cursor = 0, dates[0]
-    for d in dates:
-        if d == cursor:
-            streak += 1
-            cursor -= timedelta(days=1)
-        elif d < cursor:
-            break
-    return streak
 
 class WeeklyLetterAPIView(APIView):
     permission_classes = [IsAuthenticated]
@@ -439,9 +408,11 @@ class WeeklyLetterAPIView(APIView):
         tags=["Companion"],
         summary="Get Luna's weekly letter",
         description=(
-            "Luna's weekly letter. Written only once the account is at least 7 x 24h old "
-            "and the last 7 days hold chats on at least 3 different days; otherwise "
-            "`letter` is null, `reason` is `not_enough_entries` and `stats` is still returned."
+            "Weeks are counted from the account's creation. The letter for a week unlocks "
+            "when it ends, needs at least one chat in it, and is written once and saved. "
+            "`stats` describe the letter's week. With no letter yet, `letter` is null and "
+            "`stats` describe the week in progress; `reason` is `not_enough_entries` when "
+            "no finished week had a chat."
         ),
         responses={
             200: OpenApiResponse(description="Weekly letter"),
@@ -449,36 +420,30 @@ class WeeklyLetterAPIView(APIView):
         },
     )
     def get(self, request):
-        user_id = str(request.user.id)
-        week_start = timezone.now() - timedelta(days=7)
-        week_end = timezone.now()
+        user = request.user
+        letter, has_due_week = get_weekly_letter(user)
 
-        context = build_weekly_letter_context(user_id)
-        stats = {
-            "entry_count": context["entries_count"],
-            "dominant_emoji": context["dominant_emoji"],
-            "streak": calculate_streak(user_id),
-            "week_start": week_start.strftime("%Y-%m-%d"),
-            "week_end": week_end.strftime("%Y-%m-%d"),
+        if letter is not None:
+            start, end = week_bounds(user, letter.week_number)
+            entry_count, dominant_emoji, streak = (
+                letter.entry_count, letter.dominant_emoji, letter.streak
+            )
+        else:
+            start, end = week_bounds(user, completed_weeks(user) + 1)
+            context = build_weekly_letter_context(user.id, start, end)
+            entry_count, dominant_emoji = context["entries_count"], context["dominant_emoji"]
+            streak = calculate_streak(user.id)
+
+        data = {
+            "letter": letter.text if letter else None,
+            "stats": {
+                "entry_count": entry_count,
+                "dominant_emoji": dominant_emoji,
+                "streak": streak,
+                "week_start": start.strftime("%Y-%m-%d"),
+                "week_end": end.strftime("%Y-%m-%d"),
+            },
         }
-        if not is_weekly_letter_unlocked(request.user):
-            return Response(
-                {"letter": None, "reason": "not_enough_entries", "stats": stats},
-                status=200,
-            )
-
-        try:
-            # If the nightly cron already warmed this user's cache tonight
-            # with the same entries, this hits cache — no live Groq call.
-            letter_content = generate_weekly_letter(
-                context["formatted_entries"],
-                context["entries_count"],
-                context["dominant_emoji"],
-                request.user.preferred_language,
-                request.user.gender,
-            )
-        except Exception as e:
-            letter_content = None
-            logger.error("Error generating weekly letter: %s", e)
-
-        return Response({"letter": letter_content, "stats": stats}, status=200)
+        if not has_due_week:
+            data["reason"] = "not_enough_entries"
+        return Response(data, status=200)

@@ -23,6 +23,7 @@ This is a Django REST Framework application that provides an AI-powered wellness
 ### Key Components
 
 1. **Model Layer** ([therapist/models.py](therapist/models.py))
+   - `WeeklyLetter`: `user` (FK, cascades), `week_number`, `text`, `entry_count`, `dominant_emoji`, `streak`, `created_at`; unique per `(user, week_number)`
    - `JournalEntry`: Stores user journal/activity entries (renamed from `MoodEntry`)
      - Fields: `user_id` (CharField, db_index), `entry_type` (`EntryType` choices: `mood_chat` (default), `breathing`, `sudoku`, `drawing`, `letter_read`), `emoji`, `thoughts`, `ai_response`, `payload` (JSONField, default `{}` — shape depends on `entry_type`: `breathing` → `{"duration_seconds"}`, `sudoku` → `{"solved", "duration_seconds", "difficulty"}`, `drawing` → `{"thumbnail_url"}`, `letter_read`/`mood_chat` → unused/`{}`), `crisis_flagged` (BooleanField, db_index, default `False`), `created_at`
      - `user_id` scopes all entries to a specific user — always `str(request.user.id)`, set server-side; never accepted from the client
@@ -47,13 +48,13 @@ This is a Django REST Framework application that provides an AI-powered wellness
      - Returns entries filtered by `str(request.user.id)`, ordered by `created_at` DESC
    - `DeleteJournalEntryAPIView`: DELETE-only endpoint, `entries/<int:entry_id>/delete/` — deletes a single entry owned by the authenticated user (404 if not found/not owned)
    - `DeleteAllJournalEntriesAPIView`: DELETE-only endpoint, `entries/delete-all/` — throttled 5/minute per user by `DeleteAllJournalEntriesRateThrottle` (`delete_all` scope) as its **only** throttle class (don't add `ScopedRateThrottle` back: with the same scope it shares the cache key and counts every request twice); requires `{"confirm": true}` in the body (400 otherwise). On confirm it:
-     1. Calls `clear_weekly_letter_cache(user_id, preferred_language, gender)` ([therapist/services.py](therapist/services.py)) **before** deleting — the weekly-letter cache key is a hash of the entry content, so it must be rebuilt from the current entries first (no per-user cache key exists; older cached copies just expire within 24h and are never served)
-     2. In one transaction, deletes every entry owned by the user and resets `memory_summary = ""` / `memory_updated_at = None` on the user
-     3. Returns `{"deleted_count": N}` (200); other users' entries, memory, and cached letters are never touched
+     1. In one transaction, locks the user row, then deletes every entry and every saved `WeeklyLetter` owned by the user and resets `memory_summary = ""` / `memory_updated_at = None`
+     2. Returns `{"deleted_count": N}` (200); other users' entries, memory, and letters are never touched
    - `WeeklyLetterAPIView`: GET-only endpoint
-     - Fetches last 7 days of entries for `str(request.user.id)` via `build_weekly_letter_context()` ([therapist/services.py](therapist/services.py)). The prompt holds only the 40 most recent `mood_chat` entries; `entry_count` covers every entry in the week; `dominant_emoji` comes from the week's `mood_chat` entries, ignoring empty emojis (`""` if none)
-     - A letter is written only if the account is at least 7 x 24h old **and** the last 7 days hold `mood_chat` entries on at least `MIN_CHAT_DAYS_FOR_LETTER` (3) different days (server `TIME_ZONE`, UTC) — `is_weekly_letter_unlocked()`. Otherwise returns `{"letter": null, "reason": "not_enough_entries", "stats": {...}}` with no Groq call; the nightly job applies the same rule
-     - Calls `generate_weekly_letter(...)` (Groq, response cached 24h) to generate a personal weekly letter from Luna — may serve from cache if the nightly warm-up already ran for this user (see `generate_weekly_letters` management command below)
+     - Weeks are fixed and counted from `User.created_at`: letter N covers days 7(N-1) to 7N and unlocks when that week ends (`week_bounds()` in [therapist/services.py](therapist/services.py))
+     - `get_weekly_letter()` returns the letter for the newest finished week holding at least one `mood_chat`, generating it on demand if it isn't saved. Weeks without a chat keep the previous letter. A letter is generated once, saved in `WeeklyLetter` with its stats, and never rewritten (not even after a language change or a single-entry delete)
+     - The prompt holds only that week's 40 most recent `mood_chat` entries. `stats` describe the letter's week (`streak` as of the week's end). With no letter: `letter: null` with stats for the week in progress, plus `reason: "not_enough_entries"` when no finished week had a chat
+     - A cache claim stops two requests writing the same letter and holds a failed one back for an hour. The letter is saved under a lock on the user row and discarded if the account or its entries were deleted while Groq was running
      - Returns letter text + stats (entry_count, dominant_emoji, streak, week_start, week_end)
 
 3. **AI Service** ([therapist/ai_model.py](therapist/ai_model.py))
@@ -136,7 +137,7 @@ All endpoints below require `Authorization: Bearer <firebase-id-token>` and are 
 - `GET /api/companion/history/` — Retrieve all entries for the authenticated user
 - `GET /api/companion/weekly-letter/` — Get Luna's weekly letter for the authenticated user
 - `DELETE /api/companion/entries/<id>/delete/` — Delete a single journal entry owned by the authenticated user
-- `DELETE /api/companion/entries/delete-all/` — Delete every journal entry owned by the authenticated user, and reset their `memory_summary`/`memory_updated_at` and cached weekly letter (requires `{"confirm": true}`; throttled: 5/minute per user)
+- `DELETE /api/companion/entries/delete-all/` — Delete every journal entry owned by the authenticated user, and reset their `memory_summary`/`memory_updated_at` and remove their saved weekly letters (requires `{"confirm": true}`; throttled: 5/minute per user)
 - `GET /api/accounts/me/` — Get the authenticated user's profile
 - `PATCH /api/accounts/me/` — Update editable profile fields (`full_name`, `phone_number`, `bio`, `date_of_birth`, `gender`, `preferred_language` only)
 - `DELETE /api/accounts/delete-account/` — Delete the user's Firebase identity and local account permanently
@@ -192,7 +193,7 @@ Everything a user can read — chat prompts, memory prompt, weekly letter prompt
 
 - Therapist test file: [therapist/tests.py](therapist/tests.py) — run with `python manage.py test therapist`; mock `generate_ai_response()` to avoid real Groq calls and `core.firebase_auth.auth.verify_id_token` to avoid real Firebase calls
 - Accounts test file: [accounts/tests.py](accounts/tests.py) — run with `python manage.py test accounts`; mock `core.firebase_auth.auth.verify_id_token` for every authenticated request and `accounts.services.firebase_auth_admin.delete_user` for delete-account tests (use `firebase_admin.auth.UserNotFoundError(...)` vs. e.g. `firebase_admin.exceptions.InternalError(...)` as `side_effect` to cover both deletion outcomes) — no real Firebase project needed
-- Notable test classes: `ToneRuleTests` (tone rule), `FallbackResponseTests` (unsaved 200 fallback shape), `DeleteAllThrottleTests` (5 succeed, 6th is 429), `DeleteAllEndToEndTests` (memory + letter-cache reset, other users untouched), `HistoryValidationTests` (roles/keys/truncation/trimming), `MemoryAcrossSessionsTests` (second summary built from the first, ≤ 600 chars). Throttle and weekly-letter state live in the cache — call `cache.clear()` in `setUp`
+- Notable test classes: `ToneRuleTests` (tone rule), `FallbackResponseTests` (unsaved 200 fallback shape), `DeleteAllThrottleTests` (5 succeed, 6th is 429), `DeleteAllEndToEndTests` (memory + saved-letter reset, other users untouched), `WeeklyCycle*Tests` / `WeeklyLetterDeletionTests` (fixed weeks, single generation, deletion during generation), `HistoryValidationTests` (roles/keys/truncation/trimming), `MemoryAcrossSessionsTests` (second summary built from the first, ≤ 600 chars). Throttle, budget and letter-cooldown state live in the cache — call `cache.clear()` in `setUp`
 
 Example:
 ```python
@@ -259,10 +260,10 @@ generate_ai_response(
 - Returns AI-generated response text; may include `[SESSION_END]` tag at the end
 - Raises `LunaUnavailable` on a Groq budget miss, and other exceptions on Groq failure — caller must handle (the view turns both into an unsaved `"fallback": true` response)
 
-### Weekly Letter Cache Warm-Up
+### Nightly Weekly Letter Generation
 
 - Management command: `python manage.py generate_weekly_letters` ([therapist/management/commands/generate_weekly_letters.py](therapist/management/commands/generate_weekly_letters.py))
-- For every user whose letter is unlocked (account 7 days old, chats on 3 different days), calls `warm_weekly_letter_cache(user_id)` ([therapist/services.py](therapist/services.py)) to pre-generate and cache that user's weekly letter (same 24h Groq response cache `WeeklyLetterAPIView` reads from), so the endpoint serves from cache during the day instead of making a live Groq call
+- For every account whose week just ended with at least one `mood_chat` and no saved letter, calls `pregenerate_weekly_letter(user)` ([therapist/services.py](therapist/services.py)). Older unwritten weeks are left until the app asks
 - Paced at one live request per 20 seconds, and stops once it has used its 30 requests; users left over get their letter generated live when they open it
 - Intended to run nightly via Railway Cron — the schedule itself is configured in the Railway dashboard/service settings, not in this repo ([railway.json](railway.json) only configures the build command)
 
@@ -328,11 +329,9 @@ gunicorn core.wsgi:application --bind 0.0.0.0:$PORT
 ### GET Request Flow (Weekly Letter Endpoint)
 
 1. Request received at `GET /api/companion/weekly-letter/` — 401 if unauthenticated
-2. Entries from last 7 days fetched for `str(request.user.id)`
-3. If not unlocked (account younger than 7 x 24h, or chats on fewer than 3 days): `{"letter": null, "reason": "not_enough_entries", "stats": {...}}` (200)
-4. Entries formatted, dominant emoji found
-5. `generate_weekly_letter(...)` called — serves from the 24h Groq response cache if present (e.g. warmed overnight by `generate_weekly_letters`), otherwise calls Groq live
-6. Returns `{"letter": "...", "stats": {...}}` (200)
+2. Find the newest finished account week holding a `mood_chat`
+3. If its letter is saved, return it; otherwise generate it once and save it, keeping the previous letter if that fails
+4. Returns `{"letter": "..." | null, "stats": {...}}` (200), plus `reason: "not_enough_entries"` when no finished week had a chat
 
 ### Error Handling
 
@@ -340,7 +339,7 @@ gunicorn core.wsgi:application --bind 0.0.0.0:$PORT
 - **429**: Throttle scope exceeded (`user`, `ai_generate`, `luna_chat`, or `delete_all` — the last is 5/minute per user)
 - **400**: Invalid/missing required fields
 - **200 with `"fallback": true` and `id: 0`**: Groq error or budget miss in generate/ — nothing saved; the client should let the user resend
-- **200 with letter: null**: Groq API error in weekly-letter/
+- **200 with letter: null** and no `reason`: the first letter couldn't be generated in weekly-letter/
 - **404**: Entry not found/not owned in `DELETE /api/companion/entries/<id>/delete/`
 - **502**: Firebase-side failure deleting a user during `DELETE /api/accounts/delete-account/` (a Firebase `UserNotFoundError` is not a failure — local data is deleted and 200 is returned)
 
@@ -369,12 +368,12 @@ ai_therapist_backend/
 │   ├── crisis_ar.py      # Arabic crisis-language detection
 │   ├── groq_budget_guard.py  # Free-tier token/request budget guard (cache-backed)
 │   ├── throttles.py      # LunaChatRateThrottle, DeleteAllJournalEntriesRateThrottle
-│   ├── services.py       # build_weekly_letter_context, warm_weekly_letter_cache
+│   ├── services.py       # get_weekly_letter, pregenerate_weekly_letter, calculate_streak
 │   ├── urls.py           # App URL patterns
 │   ├── admin.py          # Admin site config
 │   ├── apps.py           # App configuration
 │   ├── tests.py          # Test cases
-│   ├── management/commands/generate_weekly_letters.py  # Nightly cache warm-up command
+│   ├── management/commands/generate_weekly_letters.py  # Nightly letter generation command
 │   └── migrations/       # Database migrations
 ├── accounts/
 │   ├── models.py         # User (AUTH_USER_MODEL, has firebase_uid, preferred_language, memory_summary)
@@ -433,7 +432,7 @@ ai_therapist_backend/
 5. `JournalEntry` rows created before the Firebase migration (under the old client-supplied `user_id` scheme) are permanently inaccessible — not linked to any `accounts.User`; documented tradeoff, not a bug
 6. Pre-Firebase `accounts.User` rows (created back when SimpleJWT existed) have `firebase_uid = NULL` and are not automatically linked to a Firebase identity — out of scope for this migration
 7. Account deletion deletes matching `therapist.JournalEntry` rows by `user_id` during account deletion — there's no FK link between the two apps, so this is an explicit query-and-delete, not a database-level cascade
-8. The cache backend (`settings.CACHES["default"]`, used by both the Groq budget guard and the weekly-letter cache) is `DatabaseCache`, backed by a `django_cache_table` created via a real migration ([therapist/migrations/0007_create_django_cache_table.py](therapist/migrations/0007_create_django_cache_table.py)) — not `LocMemCache`. This already shares state correctly across multiple worker processes (unlike `LocMemCache`, which is per-process), so the multi-worker concern doesn't apply; the actual tradeoff is that every cache read/write is a database round trip, adding load to the same Postgres instance the app already depends on rather than to a dedicated cache store
+8. The cache backend (`settings.CACHES["default"]`, used by the Groq budget guard, throttles and the weekly-letter claim) is `DatabaseCache`, backed by a `django_cache_table` created via a real migration ([therapist/migrations/0007_create_django_cache_table.py](therapist/migrations/0007_create_django_cache_table.py)) — not `LocMemCache`. This already shares state correctly across multiple worker processes (unlike `LocMemCache`, which is per-process), so the multi-worker concern doesn't apply; the actual tradeoff is that every cache read/write is a database round trip, adding load to the same Postgres instance the app already depends on rather than to a dedicated cache store
 
 ## Deployment Checklist
 
