@@ -52,7 +52,7 @@ This is a Django REST Framework application that provides an AI-powered wellness
      3. Returns `{"deleted_count": N}` (200); other users' entries, memory, and cached letters are never touched
    - `WeeklyLetterAPIView`: GET-only endpoint
      - Fetches last 7 days of entries for `str(request.user.id)` via `build_weekly_letter_context()` ([therapist/services.py](therapist/services.py)). The prompt holds only the 40 most recent `mood_chat` entries; `entry_count` covers every entry in the week; `dominant_emoji` comes from the week's `mood_chat` entries, ignoring empty emojis (`""` if none)
-     - Returns `{"letter": null, "reason": "not_enough_entries"}` if fewer than 2 entries
+     - A letter is written only if the account is at least 7 x 24h old **and** the last 7 days hold `mood_chat` entries on at least `MIN_CHAT_DAYS_FOR_LETTER` (3) different days (server `TIME_ZONE`, UTC) — `is_weekly_letter_unlocked()`. Otherwise returns `{"letter": null, "reason": "not_enough_entries", "stats": {...}}` with no Groq call; the nightly job applies the same rule
      - Calls `generate_weekly_letter(...)` (Groq, response cached 24h) to generate a personal weekly letter from Luna — may serve from cache if the nightly warm-up already ran for this user (see `generate_weekly_letters` management command below)
      - Returns letter text + stats (entry_count, dominant_emoji, streak, week_start, week_end)
 
@@ -262,7 +262,7 @@ generate_ai_response(
 ### Weekly Letter Cache Warm-Up
 
 - Management command: `python manage.py generate_weekly_letters` ([therapist/management/commands/generate_weekly_letters.py](therapist/management/commands/generate_weekly_letters.py))
-- For every user with at least 2 `JournalEntry` rows in the last 7 days, calls `warm_weekly_letter_cache(user_id)` ([therapist/services.py](therapist/services.py)) to pre-generate and cache that user's weekly letter (same 24h Groq response cache `WeeklyLetterAPIView` reads from), so the endpoint serves from cache during the day instead of making a live Groq call
+- For every user whose letter is unlocked (account 7 days old, chats on 3 different days), calls `warm_weekly_letter_cache(user_id)` ([therapist/services.py](therapist/services.py)) to pre-generate and cache that user's weekly letter (same 24h Groq response cache `WeeklyLetterAPIView` reads from), so the endpoint serves from cache during the day instead of making a live Groq call
 - Paced at one live request per 20 seconds, and stops once it has used its 30 requests; users left over get their letter generated live when they open it
 - Intended to run nightly via Railway Cron — the schedule itself is configured in the Railway dashboard/service settings, not in this repo ([railway.json](railway.json) only configures the build command)
 
@@ -329,7 +329,7 @@ gunicorn core.wsgi:application --bind 0.0.0.0:$PORT
 
 1. Request received at `GET /api/companion/weekly-letter/` — 401 if unauthenticated
 2. Entries from last 7 days fetched for `str(request.user.id)`
-3. If < 2 entries: `{"letter": null, "reason": "not_enough_entries"}` (200)
+3. If not unlocked (account younger than 7 x 24h, or chats on fewer than 3 days): `{"letter": null, "reason": "not_enough_entries", "stats": {...}}` (200)
 4. Entries formatted, dominant emoji found
 5. `generate_weekly_letter(...)` called — serves from the 24h Groq response cache if present (e.g. warmed overnight by `generate_weekly_letters`), otherwise calls Groq live
 6. Returns `{"letter": "...", "stats": {...}}` (200)

@@ -14,8 +14,8 @@ CRON_PAUSE_SECONDS = 20
 
 class Command(BaseCommand):
     help = (
-        "Pre-generates Luna's weekly letter for every user with at least 2 "
-        "mood entries in the last 7 days, warming the Groq response cache "
+        "Pre-generates Luna's weekly letter for every user whose letter is "
+        "unlocked (account 7 days old, chats on 3 days), warming the Groq response cache "
         "so the /api/companion/weekly-letter/ endpoint serves from cache "
         "during the day instead of making a live Groq call. Intended to "
         "run nightly via Railway Cron."

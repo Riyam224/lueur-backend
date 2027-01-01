@@ -1071,11 +1071,11 @@ footer {
         <div class="mth m-get">GET</div>
         <div>
           <div class="ep-path">/api/v1/companion/weekly-letter/</div>
-          <div class="ep-desc">A short, warm note from Luna about the authenticated user's last 7 days — a couple of things they shared and some encouragement for the week ahead, never a mood analysis, and nothing heavy brought up. Requires at least 2 entries in the past week. Returns the 2–3 paragraph note plus stats (dominant emoji, streak).</div>
+          <div class="ep-desc">A short, warm note from Luna about the authenticated user's last 7 days — a couple of things they shared and some encouragement for the week ahead, never a mood analysis, and nothing heavy brought up. Unlocks after your first week, with chats on at least 3 days in the past 7. Returns the 2–3 paragraph note plus stats (dominant emoji, streak).</div>
           <div class="ep-pills">
             <span class="pill pill-p">Auth: Bearer token</span>
             <span class="pill pill-g">Returns: letter + stats</span>
-            <span class="pill">Min: 2 entries / week</span>
+            <span class="pill">Min: 3 chat days, account 7d old</span>
           </div>
         </div>
         <div class="ep-badge">💌 Weekly</div>

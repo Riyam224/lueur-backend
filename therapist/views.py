@@ -16,7 +16,11 @@ from .ai_model import (
     SESSION_END_TAG,
     trigger_memory_update,
 )
-from .services import build_weekly_letter_context, clear_weekly_letter_cache
+from .services import (
+    build_weekly_letter_context,
+    clear_weekly_letter_cache,
+    is_weekly_letter_unlocked,
+)
 from .crisis import contains_crisis_language
 from .crisis_ar import contains_crisis_language_ar
 from .groq_budget_guard import get_fallback_message
@@ -434,7 +438,11 @@ class WeeklyLetterAPIView(APIView):
     @extend_schema(
         tags=["Companion"],
         summary="Get Luna's weekly letter",
-        description="Generates a personal weekly letter from Luna based on the authenticated user's recent entries.",
+        description=(
+            "Luna's weekly letter. Written only once the account is at least 7 x 24h old "
+            "and the last 7 days hold chats on at least 3 different days; otherwise "
+            "`letter` is null, `reason` is `not_enough_entries` and `stats` is still returned."
+        ),
         responses={
             200: OpenApiResponse(description="Weekly letter"),
             401: OpenApiResponse(description="Authentication required"),
@@ -446,9 +454,17 @@ class WeeklyLetterAPIView(APIView):
         week_end = timezone.now()
 
         context = build_weekly_letter_context(user_id)
-        if context is None:
+        stats = {
+            "entry_count": context["entries_count"],
+            "dominant_emoji": context["dominant_emoji"],
+            "streak": calculate_streak(user_id),
+            "week_start": week_start.strftime("%Y-%m-%d"),
+            "week_end": week_end.strftime("%Y-%m-%d"),
+        }
+        if not is_weekly_letter_unlocked(request.user):
             return Response(
-                {"letter": None, "reason": "not_enough_entries"}, status=200
+                {"letter": None, "reason": "not_enough_entries", "stats": stats},
+                status=200,
             )
 
         try:
@@ -465,16 +481,4 @@ class WeeklyLetterAPIView(APIView):
             letter_content = None
             logger.error("Error generating weekly letter: %s", e)
 
-        return Response(
-            {
-                "letter": letter_content,
-                "stats": {
-                    "entry_count": context["entries_count"],
-                    "dominant_emoji": context["dominant_emoji"],
-                    "streak": calculate_streak(user_id),
-                    "week_start": week_start.strftime("%Y-%m-%d"),
-                    "week_end": week_end.strftime("%Y-%m-%d"),
-                },
-            },
-            status=200,
-        )
+        return Response({"letter": letter_content, "stats": stats}, status=200)

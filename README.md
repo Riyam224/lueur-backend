@@ -443,7 +443,7 @@ Returns all mood entries for the authenticated user, newest first.
 
 Luna writes a short, warm note from a friend about the authenticated user's week (last 7 days): a couple of specific things they shared — people, plans, small wins, things they enjoyed — and some encouragement for the week ahead. It's deliberately not a "week in review": no mood counts or analysis, and if they shared something heavy it isn't brought up.
 
-Requires at least **2 entries** in the past 7 days; returns `null` with a reason otherwise.
+Unlocks once the account is at least 7 x 24h old and the past 7 days hold mood chats on at least **3 different days**; returns `null` with a reason and the stats otherwise.
 
 `stats.streak` is a real consecutive-day count (`calculate_streak()` in `therapist/views.py`), not just the number of entries — it walks backward from today (or yesterday, if nothing was logged today) and stops at the first gap. Any crisis-flagged entry in the window is redacted before its text is sent to Groq for the letter itself — see [Crisis Detection](#crisis-detection).
 
@@ -464,16 +464,23 @@ The letter is written in the authenticated user's `preferred_language`. Its Groq
 }
 ```
 
-**Response when not enough entries** (fewer than 2 entries in the last 7 days — `stats` is omitted entirely):
+**Response when the letter is still locked** — a letter is written only once the account is at least 7 x 24h old **and** the last 7 days hold mood chats on at least 3 different days (UTC). Until then no Groq call is made, and `stats` is still returned (`dominant_emoji` is `""` when there is none):
 
 ```json
 {
   "letter": null,
-  "reason": "not_enough_entries"
+  "reason": "not_enough_entries",
+  "stats": {
+    "entry_count": 1,
+    "dominant_emoji": "😊",
+    "streak": 1,
+    "week_start": "2026-09-24",
+    "week_end": "2026-10-01"
+  }
 }
 ```
 
-**Response when Groq fails** (enough entries existed, but `generate_weekly_letter()` raised — e.g. Groq is unreachable): `letter` is `null` but `stats` is still populated, and there is **no `reason` key** — this is how an integrator distinguishes it from the not-enough-entries case above.
+**Response when Groq fails** (the letter was unlocked, but `generate_weekly_letter()` raised — e.g. Groq is unreachable): `letter` is `null` but `stats` is still populated, and there is **no `reason` key** — this is how an integrator distinguishes it from the not-enough-entries case above.
 
 ```json
 {
@@ -531,7 +538,7 @@ python manage.py delete_user_by_email someone@example.com
 
 Both paths share one implementation, so there's no risk of the manual path doing something different (or less complete) than the in-app one.
 
-**Weekly letter cache warm-up** — `therapist/management/commands/generate_weekly_letters.py` pre-generates Luna's weekly letter (via `therapist/services.py::warm_weekly_letter_cache()`) for every user with at least 2 entries in the last 7 days, populating `generate_weekly_letter()`'s 24-hour cache ahead of time:
+**Weekly letter cache warm-up** — `therapist/management/commands/generate_weekly_letters.py` pre-generates Luna's weekly letter (via `therapist/services.py::warm_weekly_letter_cache()`) for every user whose letter is unlocked, populating `generate_weekly_letter()`'s 24-hour cache ahead of time:
 
 ```bash
 python manage.py generate_weekly_letters

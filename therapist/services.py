@@ -15,21 +15,37 @@ logger = logging.getLogger(__name__)
 
 # Keeps the prompt inside the per-minute token budget for very active users.
 LETTER_PROMPT_MAX_ENTRIES = 40
+# A letter unlocks once the account is a week old and the last week holds
+# chats on this many different days (server TIME_ZONE).
+MIN_CHAT_DAYS_FOR_LETTER = 3
+LETTER_MIN_ACCOUNT_AGE = timedelta(days=7)
+LETTER_WINDOW = timedelta(days=7)
+
+
+def is_weekly_letter_unlocked(user):
+    now = timezone.now()
+    if now - user.created_at < LETTER_MIN_ACCOUNT_AGE:
+        return False
+    chat_times = JournalEntry.objects.filter(
+        user_id=str(user.id),
+        entry_type=EntryType.MOOD_CHAT,
+        created_at__gte=now - LETTER_WINDOW,
+    ).values_list("created_at", flat=True)
+    chat_days = {timezone.localdate(created_at) for created_at in chat_times}
+    return len(chat_days) >= MIN_CHAT_DAYS_FOR_LETTER
 
 
 def build_weekly_letter_context(user_id):
     """
-    Gathers the same 7-day window data the weekly-letter endpoint uses.
-    Returns None if there aren't enough entries (< 2) to write a letter.
+    Gathers the same 7-day window data the weekly-letter endpoint uses. It
+    doesn't decide whether a letter may be written: see
+    is_weekly_letter_unlocked().
     """
-    week_start = timezone.now() - timedelta(days=7)
+    week_start = timezone.now() - LETTER_WINDOW
     entries = JournalEntry.objects.filter(
         user_id=str(user_id), created_at__gte=week_start
     ).order_by("created_at")
     entries_count = entries.count()
-
-    if entries_count < 2:
-        return None
 
     # entries_count covers everything logged this week; the prompt and the
     # dominant emoji use chats only (activities carry no words or mood).
@@ -64,8 +80,6 @@ def clear_weekly_letter_cache(user_id, preferred_language, gender):
     endpoint always rebuilds the key from the current entries.
     """
     context = build_weekly_letter_context(user_id)
-    if context is None:
-        return
     cache.delete(
         _weekly_letter_cache_key(
             context["formatted_entries"],
@@ -83,23 +97,19 @@ def warm_weekly_letter_cache(user_id):
     so a later request from the app hits the cache instead of calling
     Groq live. Safe to call from a nightly cron.
     """
-    context = build_weekly_letter_context(user_id)
-    if context is None:
+    # Entries from before Firebase can carry ids that aren't account ids.
+    user = User.objects.filter(id=user_id).first() if str(user_id).isdigit() else None
+    if user is None or not is_weekly_letter_unlocked(user):
         return False
 
-    preferred_language, gender = None, None
-    user = User.objects.filter(id=user_id).only("preferred_language", "gender").first()
-    if user is not None:
-        preferred_language = user.preferred_language
-        gender = user.gender
-
+    context = build_weekly_letter_context(user_id)
     try:
         generate_weekly_letter(
             context["formatted_entries"],
             context["entries_count"],
             context["dominant_emoji"],
-            preferred_language,
-            gender,
+            user.preferred_language,
+            user.gender,
             source=SOURCE_CRON,
         )
         return True

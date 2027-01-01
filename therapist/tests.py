@@ -260,12 +260,15 @@ class TherapistAuthIsolationTests(TestCase):
             thoughts="Entry three",
             ai_response="AI response",
         )
+        User.objects.filter(pk=user_a.pk).update(created_at=timezone.now() - timedelta(days=8))
+        for days in (1, 2):
+            _entry_at(user_a.id, timedelta(days=days))
 
         response = self.client.get(
             "/api/companion/weekly-letter/", **_auth_header("user-a")
         )
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data["stats"]["entry_count"], 2)
+        self.assertEqual(response.data["stats"]["entry_count"], 4)
         self.assertEqual(response.data["stats"]["dominant_emoji"], "😊")
         self.assertEqual(response.data["letter"], "Weekly letter")
         self.assertTrue(mock_post.called)
@@ -293,6 +296,8 @@ class TherapistAuthIsolationTests(TestCase):
             thoughts="had a good day",
             ai_response="AI response",
         )
+        User.objects.filter(pk=user_a.pk).update(created_at=timezone.now() - timedelta(days=8))
+        _chats_on_days(user_a.id, 1, 2)
 
         response = self.client.get(
             "/api/companion/weekly-letter/", **_auth_header("user-crisis")
@@ -2285,11 +2290,9 @@ class WeeklyLetterBudgetTests(_WeeklyLetterGroqMixin, TestCase):
 
 class WeeklyLetterCronTests(_WeeklyLetterGroqMixin, TestCase):
     def _users_with_entries(self, count):
-        for user_id in range(1, count + 1):
-            for i in range(2):
-                JournalEntry.objects.create(
-                    user_id=str(user_id), emoji="😊", thoughts=f"user {user_id} entry {i}"
-                )
+        for number in range(count):
+            user = _user_aged(f"cron-{number}", timedelta(days=8))
+            _chats_on_days(user.id, 0, 1, 2)
 
     def _run(self):
         from io import StringIO
@@ -2403,3 +2406,142 @@ class WeeklyLetterContextTests(TestCase):
             self._chats(1, emoji=emoji, first_age_minutes=100 - i)
 
         self.assertEqual(self._context()["dominant_emoji"], "😊")
+
+
+# ---------------------------------------------------------------------------
+# Weekly letter unlock: account at least 7 x 24h old AND chats on 3 days.
+# ---------------------------------------------------------------------------
+def _user_aged(uid, age):
+    from accounts.models import User
+
+    user = User.objects.create(email=f"{uid}@example.com", firebase_uid=uid, username=uid)
+    User.objects.filter(pk=user.pk).update(created_at=timezone.now() - age)
+    user.refresh_from_db()
+    return user
+
+
+def _chats_on_days(user_id, *days_ago):
+    for days in days_ago:
+        _entry_at(user_id, timedelta(days=days), thoughts=f"user {user_id} day {days}")
+
+
+class WeeklyLetterUnlockTests(TestCase):
+    URL = "/api/v1/companion/weekly-letter/"
+
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.client = APIClient()
+        patcher = patch("core.firebase_auth.auth.verify_id_token")
+        patcher.start().return_value = {"uid": "unlock", "email": "unlock@example.com"}
+        self.addCleanup(patcher.stop)
+        patcher = patch("therapist.ai_model.requests.post", return_value=_GroqReply())
+        self.mock_post = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _get(self):
+        response = self.client.get(self.URL, **_auth_header("unlock"))
+        self.assertEqual(response.status_code, 200)
+        return response.data
+
+    def _assert_locked(self, data, entry_count):
+        self.assertIsNone(data["letter"])
+        self.assertEqual(data["reason"], "not_enough_entries")
+        self.assertEqual(data["stats"]["entry_count"], entry_count)
+        self.mock_post.assert_not_called()
+
+    def test_week_old_account_with_chats_on_3_days_gets_a_letter(self):
+        user = _user_aged("unlock", timedelta(days=7))
+        _chats_on_days(user.id, 0, 1, 2)
+
+        self.assertEqual(self._get()["letter"], "hey")
+        self.assertEqual(self.mock_post.call_count, 1)
+
+    def test_account_just_under_7_times_24h_old_is_locked(self):
+        user = _user_aged("unlock", timedelta(days=7) - timedelta(minutes=1))
+        _chats_on_days(user.id, 0, 1, 2)
+
+        self._assert_locked(self._get(), entry_count=3)
+
+    def test_chats_on_only_2_days_is_locked(self):
+        user = _user_aged("unlock", timedelta(days=30))
+        _chats_on_days(user.id, 0, 0, 0, 1, 1)
+
+        self._assert_locked(self._get(), entry_count=5)
+
+    def test_activity_days_do_not_count_toward_the_3_days(self):
+        user = _user_aged("unlock", timedelta(days=30))
+        _chats_on_days(user.id, 0, 1)
+        _entry_at(user.id, timedelta(days=2), entry_type="breathing")
+
+        self._assert_locked(self._get(), entry_count=3)
+
+    def test_chats_older_than_7_days_do_not_count(self):
+        user = _user_aged("unlock", timedelta(days=30))
+        _chats_on_days(user.id, 0, 1, 8)
+
+        self._assert_locked(self._get(), entry_count=2)
+
+    def test_locked_response_without_entries_still_has_full_stats(self):
+        _user_aged("unlock", timedelta(days=30))
+
+        data = self._get()
+
+        self._assert_locked(data, entry_count=0)
+        self.assertEqual(data["stats"]["dominant_emoji"], "")
+        self.assertEqual(data["stats"]["streak"], 0)
+        self.assertEqual(
+            set(data["stats"]),
+            {"entry_count", "dominant_emoji", "streak", "week_start", "week_end"},
+        )
+
+    def test_delete_all_clears_a_cached_letter_while_locked(self):
+        from .ai_model import _weekly_letter_cache_key
+        from .services import build_weekly_letter_context
+
+        user = _user_aged("unlock", timedelta(days=1))
+        _chats_on_days(user.id, 0, 0)
+        context = build_weekly_letter_context(str(user.id))
+        key = _weekly_letter_cache_key(
+            context["formatted_entries"], context["entries_count"],
+            context["dominant_emoji"], user.preferred_language, user.gender,
+        )
+        cache.set(key, "cached letter")
+
+        self.client.delete(
+            "/api/v1/companion/entries/delete-all/", {"confirm": True},
+            format="json", **_auth_header("unlock"),
+        )
+
+        self.assertIsNone(cache.get(key))
+
+
+class WeeklyLetterCronUnlockTests(_WeeklyLetterGroqMixin, TestCase):
+    def _run(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        call_command("generate_weekly_letters", stdout=StringIO())
+
+    def test_cron_skips_a_new_account(self):
+        _chats_on_days(_user_aged("new", timedelta(days=2)).id, 0, 1, 2)
+
+        self._run()
+
+        self.mock_post.assert_not_called()
+
+    def test_cron_skips_chats_on_only_2_days(self):
+        _chats_on_days(_user_aged("quiet", timedelta(days=30)).id, 0, 1, 1)
+
+        self._run()
+
+        self.mock_post.assert_not_called()
+
+    def test_cron_skips_entries_without_an_account(self):
+        _chats_on_days("999", 0, 1, 2)
+        _chats_on_days("legacy-client-id", 0, 1, 2)
+
+        self._run()
+
+        self.mock_post.assert_not_called()
