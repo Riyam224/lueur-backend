@@ -18,6 +18,7 @@ from .ai_model import (
 from .services import (
     build_weekly_letter_context,
     completed_weeks,
+    delete_entry,
     get_weekly_letter,
     week_bounds,
 )
@@ -337,7 +338,10 @@ class DeleteJournalEntryAPIView(APIView):
     @extend_schema(
         tags=["Companion"],
         summary="Delete a journal entry",
-        description="Deletes a single journal entry owned by the authenticated user.",
+        description=(
+            "Deletes a single journal entry owned by the authenticated user, and the saved "
+            "weekly letter of the week containing it, which is then written again without it."
+        ),
         responses={
             204: OpenApiResponse(description="Entry deleted"),
             401: OpenApiResponse(description="Authentication required"),
@@ -345,10 +349,7 @@ class DeleteJournalEntryAPIView(APIView):
         },
     )
     def delete(self, request, entry_id):
-        deleted_count, _ = JournalEntry.objects.filter(
-            user_id=str(request.user.id), pk=entry_id
-        ).delete()
-        if deleted_count == 0:
+        if not delete_entry(request.user, entry_id):
             return Response(status=status.HTTP_404_NOT_FOUND)
         return Response(status=status.HTTP_204_NO_CONTENT)
 

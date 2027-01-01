@@ -27,6 +27,11 @@ def completed_weeks(user, now=None):
     return max(0, ((now or timezone.now()) - user.created_at) // WEEK)
 
 
+def _week_number(user, moment):
+    """Which of the account's weeks (1-based) `moment` falls in."""
+    return (moment - user.created_at) // WEEK + 1
+
+
 def week_bounds(user, number):
     """Start (inclusive) and end (exclusive) of the account's week `number`."""
     start = user.created_at + (number - 1) * WEEK
@@ -50,7 +55,7 @@ def _latest_week_with_a_chat(user):
     )
     if latest is None:
         return None
-    return (latest.created_at - user.created_at) // WEEK + 1
+    return _week_number(user, latest.created_at)
 
 
 def build_weekly_letter_context(user_id, start, end):
@@ -77,7 +82,7 @@ def build_weekly_letter_context(user_id, start, end):
         "formatted_entries": formatted_entries,
         "entries_count": entries.count(),
         "dominant_emoji": dominant_emoji,
-        "entry_ids": [e.pk for e in recent_chats],
+        "entry_ids": list(entries.values_list("pk", flat=True)),
     }
 
 
@@ -98,6 +103,23 @@ def _save_letter(user, number, entry_ids, fields):
         return letter
 
 
+def delete_entry(user, entry_id):
+    """Deletes one of the user's entries, and the letter of the week holding
+    it so that it's written again without the entry. Returns False if the
+    user has no such entry."""
+    with transaction.atomic():
+        # Same lock as _save_letter: a letter being saved right now either
+        # commits before this and is removed, or sees the entry is gone.
+        User.objects.select_for_update().filter(pk=user.pk).first()
+        entry = JournalEntry.objects.filter(user_id=str(user.pk), pk=entry_id).first()
+        if entry is None:
+            return False
+        number = _week_number(user, entry.created_at)
+        entry.delete()
+        WeeklyLetter.objects.filter(user_id=user.pk, week_number=number).delete()
+    return True
+
+
 def _write_letter(user, number, source):
     """Generates and saves week `number`'s letter. Returns None if it can't
     be written now."""
@@ -113,7 +135,7 @@ def _write_letter(user, number, source):
 
     start, end = week_bounds(user, number)
     context = build_weekly_letter_context(user.pk, start, end)
-    if not context["entry_ids"]:  # deleted since the week was picked
+    if not context["formatted_entries"]:  # chats deleted since the week was picked
         cache.delete(claim)
         return None
     fields = {

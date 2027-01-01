@@ -2784,3 +2784,104 @@ class WeeklyLetterCronCycleTests(_WeeklyLetterGroqMixin, TestCase):
         self._run()
 
         self.mock_post.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Deleting one entry removes that week's letter, so it is written again.
+# ---------------------------------------------------------------------------
+class DeleteEntryRewritesLetterTests(_LetterGroqMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = _user_aged("cycle", timedelta(days=15))
+        _entry_in_week(self.user, 1, thoughts="last week")
+        self.secret = _entry_in_week(self.user, 2, day=1, thoughts="a secret")
+        self.kept = _entry_in_week(self.user, 2, day=2, thoughts="the picnic")
+
+    def _delete(self, entry):
+        response = self.client.delete(
+            f"/api/v1/companion/entries/{entry.id}/delete/", **_auth_header("cycle")
+        )
+        self.assertEqual(response.status_code, 204)
+
+    def _last_prompt(self):
+        return self.mock_post.call_args.kwargs["json"]["messages"][1]["content"]
+
+    def test_letter_is_rewritten_without_the_deleted_entry(self):
+        self._get()
+
+        self._delete(self.secret)
+        data = self._get()
+
+        self.assertEqual(data["letter"], "letter 2")
+        self.assertIn("the picnic", self._last_prompt())
+        self.assertNotIn("a secret", self._last_prompt())
+        self.assertEqual(data["stats"]["entry_count"], 1)
+
+    def test_deleting_an_activity_also_rewrites_the_letter(self):
+        activity = _entry_in_week(self.user, 2, day=3, entry_type="breathing")
+        self._get()
+
+        self._delete(activity)
+
+        self.assertEqual(self._get()["letter"], "letter 2")
+
+    def test_deleting_an_entry_from_another_week_keeps_the_letter(self):
+        older = _entry_in_week(self.user, 1, day=3)
+        self._get()
+
+        self._delete(older)
+
+        self.assertEqual(self._get()["letter"], "letter 1")
+        self.assertEqual(self.mock_post.call_count, 1)
+
+    def test_only_the_deleted_entrys_week_loses_its_letter(self):
+        from .models import WeeklyLetter
+
+        WeeklyLetter.objects.create(user=self.user, week_number=1, text="one", entry_count=1)
+        self._get()
+
+        self._delete(self.secret)
+
+        self.assertEqual([l.week_number for l in _saved_letters(self.user.id)], [1])
+
+    def test_week_left_without_a_chat_falls_back_to_the_previous_letter(self):
+        from .models import WeeklyLetter
+
+        WeeklyLetter.objects.create(user=self.user, week_number=1, text="one", entry_count=1)
+        self._get()
+
+        self._delete(self.secret)
+        self._delete(self.kept)
+
+        self.assertEqual(self._get()["letter"], "one")
+
+    def test_rewrite_waits_for_budget_and_never_shows_the_old_letter(self):
+        self._get()
+        self._delete(self.secret)
+
+        with patch("therapist.ai_model.check_and_reserve_budget_with_retry", return_value=False):
+            data = self._get()
+
+        self.assertIsNone(data["letter"])
+        self.assertEqual(self.mock_post.call_count, 1)
+
+    def test_another_users_entry_leaves_their_letter_alone(self):
+        from .services import get_weekly_letter
+
+        other = _user_aged("other", timedelta(days=8))
+        theirs = _entry_in_week(other, 1)
+        get_weekly_letter(other)
+
+        response = self.client.delete(
+            f"/api/v1/companion/entries/{theirs.id}/delete/", **_auth_header("cycle")
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(_saved_letters(other.id).exists())
+
+    def test_activity_deleted_during_generation_saves_nothing(self):
+        activity = _entry_in_week(self.user, 2, day=3, entry_type="breathing")
+        self.during_groq = lambda: self._delete(activity)
+
+        self.assertIsNone(self._get()["letter"])
+        self.assertFalse(_saved_letters().exists())

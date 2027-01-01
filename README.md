@@ -296,7 +296,7 @@ Logs a completed activity — no AI call, no crisis check. `entry_type` is one o
 
 Both endpoints are hard deletes — there is no soft-delete flag anywhere in this codebase, matching `DeleteAccountView`'s convention. Both are scoped to `request.user`; neither accepts a `user_id` from the client.
 
-**DELETE `/api/companion/entries/<id>/delete/`** — deletes a single entry. The lookup and the ownership check happen in one query (`JournalEntry.objects.filter(user_id=str(request.user.id), pk=entry_id)`), never a plain `pk`-only lookup — so an `id` that exists but belongs to another user returns the same `404` as an `id` that doesn't exist at all, and never leaks which case it was.
+**DELETE `/api/companion/entries/<id>/delete/`** — deletes a single entry. The lookup and the ownership check happen in one query (`JournalEntry.objects.filter(user_id=str(request.user.id), pk=entry_id)`), never a plain `pk`-only lookup — so an `id` that exists but belongs to another user returns the same `404` as an `id` that doesn't exist at all, and never leaks which case it was. The saved weekly letter of the week containing the entry is removed too, and written again without it the next time it's requested.
 
 ```bash
 curl -X DELETE https://web-production-f8628.up.railway.app/api/v1/companion/entries/51/delete/ \
@@ -443,7 +443,7 @@ Returns all mood entries for the authenticated user, newest first.
 
 Luna writes a short, warm note from a friend about one week of the authenticated user's life: a couple of specific things they shared — people, plans, small wins, things they enjoyed — and some encouragement for the week ahead. It's deliberately not a "week in review": no mood counts or analysis, and if they shared something heavy it isn't brought up.
 
-**Fixed weeks.** Weeks are counted from when the account was created: letter N covers days 7(N-1) to 7N and unlocks when that week ends. It needs at least one mood chat in that week; a week without one keeps the previous letter. Each letter is generated once (one Groq call), saved, and returned unchanged until the next one is ready. It is written in the `preferred_language` set at the time.
+**Fixed weeks.** Weeks are counted from when the account was created: letter N covers days 7(N-1) to 7N and unlocks when that week ends. It needs at least one mood chat in that week; a week without one keeps the previous letter. Each letter is generated once (one Groq call), saved, and returned unchanged until the next one is ready. Deleting a single entry removes that week's letter, and it is written again without the entry the next time it's requested. It is written in the `preferred_language` set at the time.
 
 **`stats` describe the same week as the letter**, except `streak`: it is the current consecutive-day count (`calculate_streak()` in `therapist/views.py`). Dates are in UTC. Crisis-flagged text is redacted before anything is sent to Groq — see [Crisis Detection](#crisis-detection).
 

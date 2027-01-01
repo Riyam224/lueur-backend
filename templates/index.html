@@ -985,7 +985,7 @@ footer {
         <div class="mth m-delete">DELETE</div>
         <div>
           <div class="ep-path">/api/v1/companion/entries/&lt;id&gt;/delete/</div>
-          <div class="ep-desc">Deletes a single journal entry owned by the authenticated user. Ownership is checked in the same query as the lookup — a wrong or another user's <code>id</code> returns a plain 404, never leaking whether the entry exists for someone else.</div>
+          <div class="ep-desc">Deletes a single journal entry owned by the authenticated user. Ownership is checked in the same query as the lookup — a wrong or another user's <code>id</code> returns a plain 404, never leaking whether the entry exists for someone else. That week's saved letter is removed and written again without the entry.</div>
           <div class="ep-pills">
             <span class="pill pill-p">Auth: Bearer token</span>
             <span class="pill">Scoped: request.user only</span>
