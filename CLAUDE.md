@@ -23,7 +23,7 @@ This is a Django REST Framework application that provides an AI-powered wellness
 ### Key Components
 
 1. **Model Layer** ([therapist/models.py](therapist/models.py))
-   - `WeeklyLetter`: `user` (FK, cascades), `week_number`, `text`, `entry_count`, `dominant_emoji`, `streak`, `created_at`; unique per `(user, week_number)`
+   - `WeeklyLetter`: `user` (FK, cascades), `week_number`, `text`, `entry_count`, `dominant_emoji`, `created_at`; unique per `(user, week_number)`
    - `JournalEntry`: Stores user journal/activity entries (renamed from `MoodEntry`)
      - Fields: `user_id` (CharField, db_index), `entry_type` (`EntryType` choices: `mood_chat` (default), `breathing`, `sudoku`, `drawing`, `letter_read`), `emoji`, `thoughts`, `ai_response`, `payload` (JSONField, default `{}` — shape depends on `entry_type`: `breathing` → `{"duration_seconds"}`, `sudoku` → `{"solved", "duration_seconds", "difficulty"}`, `drawing` → `{"thumbnail_url"}`, `letter_read`/`mood_chat` → unused/`{}`), `crisis_flagged` (BooleanField, db_index, default `False`), `created_at`
      - `user_id` scopes all entries to a specific user — always `str(request.user.id)`, set server-side; never accepted from the client
@@ -53,7 +53,7 @@ This is a Django REST Framework application that provides an AI-powered wellness
    - `WeeklyLetterAPIView`: GET-only endpoint
      - Weeks are fixed and counted from `User.created_at`: letter N covers days 7(N-1) to 7N and unlocks when that week ends (`week_bounds()` in [therapist/services.py](therapist/services.py))
      - `get_weekly_letter()` returns the letter for the newest finished week holding at least one `mood_chat`, generating it on demand if it isn't saved. Weeks without a chat keep the previous letter. A letter is generated once, saved in `WeeklyLetter` with its stats, and never rewritten (not even after a language change or a single-entry delete)
-     - The prompt holds only that week's 40 most recent `mood_chat` entries. `stats` describe the letter's week (`streak` as of the week's end). With no letter: `letter: null` with stats for the week in progress, plus `reason: "not_enough_entries"` when no finished week had a chat
+     - The prompt holds only that week's 40 most recent `mood_chat` entries. `stats` describe the letter's week, except `streak`, which is always the current one. With no letter: `letter: null` with stats for the week in progress, plus `reason: "not_enough_entries"` when no finished week had a chat
      - A cache claim stops two requests writing the same letter and holds a failed one back for an hour. The letter is saved under a lock on the user row and discarded if the account or its entries were deleted while Groq was running
      - Returns letter text + stats (entry_count, dominant_emoji, streak, week_start, week_end)
 
@@ -368,7 +368,7 @@ ai_therapist_backend/
 │   ├── crisis_ar.py      # Arabic crisis-language detection
 │   ├── groq_budget_guard.py  # Free-tier token/request budget guard (cache-backed)
 │   ├── throttles.py      # LunaChatRateThrottle, DeleteAllJournalEntriesRateThrottle
-│   ├── services.py       # get_weekly_letter, pregenerate_weekly_letter, calculate_streak
+│   ├── services.py       # get_weekly_letter, pregenerate_weekly_letter
 │   ├── urls.py           # App URL patterns
 │   ├── admin.py          # Admin site config
 │   ├── apps.py           # App configuration

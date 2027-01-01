@@ -81,7 +81,6 @@ class WeeklyLetter(models.Model):
     text = models.TextField()
     entry_count = models.PositiveIntegerField()
     dominant_emoji = models.CharField(max_length=10, blank=True, default="")
-    streak = models.PositiveIntegerField()
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):

@@ -1696,7 +1696,7 @@ class DeleteAllEndToEndTests(TestCase):
 
         return WeeklyLetter.objects.create(
             user=user, week_number=1, text=f"letter for {user.firebase_uid}",
-            entry_count=3, dominant_emoji="😊", streak=1,
+            entry_count=3, dominant_emoji="😊",
         )
 
     def test_full_flow(self):
@@ -2460,10 +2460,10 @@ class _LetterGroqMixin:
         return response.data
 
     def _assert_still_week_one(self, user, data, before):
-        """Same letter and stats; the dates are compared against the account's
-        creation, which _age() moves."""
+        """Same letter and week stats; the dates are compared against the
+        account's creation, which _age() moves. The streak is live."""
         self.assertEqual(data["letter"], before["letter"])
-        for key in ("entry_count", "dominant_emoji", "streak"):
+        for key in ("entry_count", "dominant_emoji"):
             self.assertEqual(data["stats"][key], before["stats"][key])
         self.assertEqual(data["stats"]["week_start"], user.created_at.strftime("%Y-%m-%d"))
 
@@ -2516,8 +2516,30 @@ class WeeklyCycleTests(_LetterGroqMixin, TestCase):
 
         self.assertEqual(stats["entry_count"], 2)
         self.assertEqual(stats["dominant_emoji"], "😢")
-        self.assertEqual(stats["streak"], 2)  # as the week ended
         self.assertEqual(stats["week_start"], user.created_at.strftime("%Y-%m-%d"))
+
+    def test_streak_is_the_current_one_not_the_letter_weeks(self):
+        user = _user_aged("cycle", timedelta(days=20))
+        _entry_in_week(user, 1, day=5)
+        _entry_in_week(user, 1, day=6)
+        for days_ago in (0, 1, 2):
+            _entry_at(user.id, timedelta(days=days_ago), entry_type="breathing")
+
+        data = self._get()
+
+        self.assertIsNotNone(data["letter"])
+        self.assertEqual(data["stats"]["streak"], 3)
+
+    def test_streak_keeps_moving_while_the_letter_stays(self):
+        user = _user_aged("cycle", timedelta(days=8))
+        _entry_in_week(user, 1)
+        first = self._get()
+
+        _entry_at(user.id, timedelta(0), entry_type="breathing")
+        second = self._get()
+
+        self.assertEqual(second["letter"], first["letter"])
+        self.assertEqual(second["stats"]["streak"], first["stats"]["streak"] + 1)
 
     def test_only_that_weeks_entries_reach_the_prompt(self):
         user = _user_aged("cycle", timedelta(days=16))

@@ -445,7 +445,7 @@ Luna writes a short, warm note from a friend about one week of the authenticated
 
 **Fixed weeks.** Weeks are counted from when the account was created: letter N covers days 7(N-1) to 7N and unlocks when that week ends. It needs at least one mood chat in that week; a week without one keeps the previous letter. Each letter is generated once (one Groq call), saved, and returned unchanged until the next one is ready. It is written in the `preferred_language` set at the time.
 
-**`stats` describe the same week as the letter**; `streak` is the consecutive-day count as that week ended. Dates are in UTC. Crisis-flagged text is redacted before anything is sent to Groq — see [Crisis Detection](#crisis-detection).
+**`stats` describe the same week as the letter**, except `streak`: it is the current consecutive-day count (`calculate_streak()` in `therapist/views.py`). Dates are in UTC. Crisis-flagged text is redacted before anything is sent to Groq — see [Crisis Detection](#crisis-detection).
 
 **Response (200)**:
 
@@ -586,10 +586,10 @@ lueur-backend/
 │   └── asgi.py
 ├── therapist/
 │   ├── models.py          # JournalEntry (entry_type + payload for non-chat activities), ContentReport (moderation reports)
-│   ├── views.py           # GenerateResponseAPIView, AllHistoryAPIView, WeeklyLetterAPIView, ActivityEntryAPIView, ReportContentView
+│   ├── views.py           # GenerateResponseAPIView, AllHistoryAPIView, WeeklyLetterAPIView, ActivityEntryAPIView, ReportContentView, calculate_streak()
 │   ├── serializers.py     # JournalEntrySerializer, JournalEntryCreateSerializer, ActivityEntryCreateSerializer, ContentReportSerializer (no user_id field)
 │   ├── ai_model.py        # Groq integration — generate_ai_response() (raises LunaUnavailable on a budget miss), generate_weekly_letter(), cumulative memory update, shared _call_groq() retry helper
-│   ├── services.py        # weekly letter cycle (get_weekly_letter(), pregenerate_weekly_letter()) and calculate_streak()
+│   ├── services.py        # weekly letter cycle (get_weekly_letter(), pregenerate_weekly_letter())
 │   ├── luna_prompts.py    # LunaPromptProvider — language/gender-aware prompts, apply_gender_variant(), placeholder safety checks
 │   ├── crisis.py          # contains_crisis_language(), CRISIS_RESPONSE — English crisis detection (slang + narrow safe phrases)
 │   ├── crisis_ar.py       # contains_crisis_language_ar(), normalize_ar() — Arabic crisis detection (sibling module, runs alongside crisis.py)

@@ -23,37 +23,6 @@ WEEK = timedelta(days=7)
 LETTER_RETRY_COOLDOWN_SECONDS = 60 * 60
 
 
-def calculate_streak(user_id, now=None):
-    # Intentionally unfiltered by entry_type — any activity (mood_chat,
-    # breathing, sudoku, drawing, letter_read) counts toward the streak,
-    # per product decision. Do not add an entry_type filter here.
-    now = now or timezone.now()
-    today = timezone.localtime(now).date()
-
-    dates = sorted(
-        {
-            timezone.localtime(dt).date()
-            for dt in JournalEntry.objects.filter(
-                user_id=str(user_id), created_at__lte=now
-            ).values_list("created_at", flat=True)
-        },
-        reverse=True,
-    )
-    if not dates:
-        return 0
-    if (today - dates[0]).days > 1:
-        return 0
-
-    streak, cursor = 0, dates[0]
-    for d in dates:
-        if d == cursor:
-            streak += 1
-            cursor -= timedelta(days=1)
-        elif d < cursor:
-            break
-    return streak
-
-
 def completed_weeks(user, now=None):
     return max(0, ((now or timezone.now()) - user.created_at) // WEEK)
 
@@ -150,7 +119,6 @@ def _write_letter(user, number, source):
     fields = {
         "entry_count": context["entries_count"],
         "dominant_emoji": context["dominant_emoji"],
-        "streak": calculate_streak(user.pk, now=end),
     }
     try:
         fields["text"] = generate_weekly_letter(

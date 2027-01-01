@@ -21,7 +21,6 @@ class Migration(migrations.Migration):
                 ('text', models.TextField()),
                 ('entry_count', models.PositiveIntegerField()),
                 ('dominant_emoji', models.CharField(blank=True, default='', max_length=10)),
-                ('streak', models.PositiveIntegerField()),
                 ('created_at', models.DateTimeField(auto_now_add=True)),
                 ('user', models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name='weekly_letters', to=settings.AUTH_USER_MODEL)),
             ],

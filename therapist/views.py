@@ -17,7 +17,6 @@ from .ai_model import (
 )
 from .services import (
     build_weekly_letter_context,
-    calculate_streak,
     completed_weeks,
     get_weekly_letter,
     week_bounds,
@@ -32,6 +31,7 @@ from .serializers import (
     ActivityEntryCreateSerializer,
     ContentReportSerializer,
 )
+from datetime import timedelta
 from django.db import transaction
 from django.utils import timezone
 from .models import JournalEntry, WeeklyLetter
@@ -401,6 +401,36 @@ bulk deletion.
         return Response({"deleted_count": deleted_count}, status=status.HTTP_200_OK)
 
 
+def calculate_streak(user_id, now=None):
+    # Intentionally unfiltered by entry_type — any activity (mood_chat,
+    # breathing, sudoku, drawing, letter_read) counts toward the streak,
+    # per product decision. Do not add an entry_type filter here.
+    now = now or timezone.now()
+    today = timezone.localtime(now).date()
+
+    dates = sorted(
+        {
+            timezone.localtime(dt).date()
+            for dt in JournalEntry.objects.filter(user_id=str(user_id)).values_list(
+                "created_at", flat=True
+            )
+        },
+        reverse=True,
+    )
+    if not dates:
+        return 0
+    if (today - dates[0]).days > 1:
+        return 0
+
+    streak, cursor = 0, dates[0]
+    for d in dates:
+        if d == cursor:
+            streak += 1
+            cursor -= timedelta(days=1)
+        elif d < cursor:
+            break
+    return streak
+
 class WeeklyLetterAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -410,7 +440,7 @@ class WeeklyLetterAPIView(APIView):
         description=(
             "Weeks are counted from the account's creation. The letter for a week unlocks "
             "when it ends, needs at least one chat in it, and is written once and saved. "
-            "`stats` describe the letter's week. With no letter yet, `letter` is null and "
+            "`stats` describe the letter's week, except `streak`, which is current. With no letter yet, `letter` is null and "
             "`stats` describe the week in progress; `reason` is `not_enough_entries` when "
             "no finished week had a chat."
         ),
@@ -425,21 +455,18 @@ class WeeklyLetterAPIView(APIView):
 
         if letter is not None:
             start, end = week_bounds(user, letter.week_number)
-            entry_count, dominant_emoji, streak = (
-                letter.entry_count, letter.dominant_emoji, letter.streak
-            )
+            entry_count, dominant_emoji = letter.entry_count, letter.dominant_emoji
         else:
             start, end = week_bounds(user, completed_weeks(user) + 1)
             context = build_weekly_letter_context(user.id, start, end)
             entry_count, dominant_emoji = context["entries_count"], context["dominant_emoji"]
-            streak = calculate_streak(user.id)
 
         data = {
             "letter": letter.text if letter else None,
             "stats": {
                 "entry_count": entry_count,
                 "dominant_emoji": dominant_emoji,
-                "streak": streak,
+                "streak": calculate_streak(user.id),  # current, not the letter's week
                 "week_start": start.strftime("%Y-%m-%d"),
                 "week_end": end.strftime("%Y-%m-%d"),
             },
